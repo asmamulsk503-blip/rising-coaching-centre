@@ -85,3 +85,29 @@ Tracks scheduled and manual monthly auto-due batch runs.
 
 ### 8. `settings/coaching`
 Single global document for centre branding, global fallback fee, due day of month, and contact details.
+
+### 9. `studentAttendance/{YYYY-MM-DD}_{studentId}`
+Daily attendance records for active students (Teachers & Admins).
+- `id`: string (`YYYY-MM-DD_{studentId}`)
+- `date`: string (`YYYY-MM-DD` local date)
+- `studentId`, `studentName`: strings
+- `branchId`: string
+- `batch`: string (optional)
+- `status`: `"present"` | `"absent"` | `"late"`
+- `markedBy`, `markedByName`: marker Coaching ID & name
+- `markedByRole`: `"ceo"` | `"head_teacher"` | `"teacher"`
+- `timestamp`: number (`Date.now()`)
+- `updatedAt`: ISO string
+
+### 10. `teacherAttendance/{YYYY-MM-DD}_{teacherId}`
+Daily attendance records for active teachers / head teachers (**Admins only**: `ceo` & `head_teacher`).
+- `id`: string (`YYYY-MM-DD_{teacherId}`)
+- `date`: string (`YYYY-MM-DD` local date)
+- `teacherId`, `teacherName`: strings
+- `branchId`: string | null
+- `subjects`: string[] (optional)
+- `status`: `"present"` | `"absent"` | `"late"`
+- `markedBy`, `markedByName`: marker Coaching ID & name
+- `markedByRole`: `"ceo"` | `"head_teacher"`
+- `timestamp`: number (`Date.now()`)
+- `updatedAt`: ISO string

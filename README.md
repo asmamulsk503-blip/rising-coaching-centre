@@ -4,6 +4,7 @@ A mobile-first, native-app-like Progressive Web App (PWA) for multi-branch coach
 
 ## Production Stack (Firebase Spark Free Plan)
 - **Frontend:** Vite + React 18 + TypeScript + Vanilla CSS (layered design tokens, native `<dialog>` sheets, View Transitions API)
+- **Attendance Management:** Role-based daily Student & Teacher attendance (`studentAttendance` / `teacherAttendance` in Firestore) with local date picker, search, batch filter, live summary counters, quick Mark All Present / Save Attendance, and a built-in **English / বাংলা** toggle
 - **PWA:** `public/manifest.webmanifest`, `public/sw.js`, `public/offline.html`, custom logo (`public/logo.png`)
 - **Backend:** 100% live **Firebase Firestore** (Spark Free Plan compatible — no Blaze plan, Cloud Functions, or Secret Manager required)
 - **Authentication:** Custom Coaching ID + numeric PIN verified with salted **PBKDF2-SHA256** hashes via Web Crypto API (`src/lib/pinAuth.ts`). First-time launch prompts **`Asmamul Sk` (`RCC-CEO-001`)** to create the private CEO PIN with zero demo data preloaded.

@@ -190,6 +190,39 @@ rules_version = '2';
 //     - contactPhone: string (optional, 0..30)
 //     - updatedAt: ISO string (required, 10..40)
 //
+// Collection: studentAttendance/{recordId}
+//   Daily attendance records for active students (recordId == `${date}_${studentId}`; no delete).
+//   Fields:
+//     - id: string (required, immutable, == recordId, == `${date}_${studentId}`)
+//     - date: string YYYY-MM-DD (required, immutable)
+//     - studentId: string (required, immutable, 1..64, non-blank)
+//     - studentName: string (required, 1..120, non-blank)
+//     - branchId: string (required, immutable, 1..64, non-blank)
+//     - batch: string (optional, 0..120)
+//     - status: 'present' | 'absent' | 'late' (required)
+//     - markedBy: string (required, 1..64, non-blank, active ceo/head_teacher/teacher)
+//     - markedByName: string (required, 1..120, non-blank)
+//     - markedByRole: 'ceo' | 'head_teacher' | 'teacher' (required, matches users/{markedBy}.role)
+//     - timestamp: int (required, > 0, <= 9999999999999)
+//     - updatedAt: ISO string (required, 10..40)
+//
+// Collection: teacherAttendance/{recordId}
+//   Daily attendance records for teachers / head teachers (recordId == `${date}_${teacherId}`; no delete).
+//   Admin-only markers (`ceo` or `head_teacher`).
+//   Fields:
+//     - id: string (required, immutable, == recordId, == `${date}_${teacherId}`)
+//     - date: string YYYY-MM-DD (required, immutable)
+//     - teacherId: string (required, immutable, 1..64, non-blank)
+//     - teacherName: string (required, 1..120, non-blank)
+//     - branchId: string | null (required, 1..64 non-blank or null for head_teacher)
+//     - subjects: list<string> (optional, max 30 entries, each 1..80 chars)
+//     - status: 'present' | 'absent' | 'late' (required)
+//     - markedBy: string (required, 1..64, non-blank, active ceo/head_teacher)
+//     - markedByName: string (required, 1..120, non-blank)
+//     - markedByRole: 'ceo' | 'head_teacher' (required, matches users/{markedBy}.role)
+//     - timestamp: int (required, > 0, <= 9999999999999)
+//     - updatedAt: ISO string (required, 10..40)
+//
 // Note: Date/time fields are stored as ISO 8601 strings by the client. Regex
 // checks validate format only (not calendar logic such as Feb 31). Migrating
 // to Firestore `timestamp` / `serverTimestamp()` is recommended when moving to
@@ -622,6 +655,135 @@ service cloud.firestore {
         && isValidIsoDate(data.updatedAt);
     }
 
+    function isValidSubjectAt(items, idx) {
+      return items.size() <= idx || isStringLen(items[idx], 1, 80);
+    }
+
+    function isValidSubjectsList(data) {
+      return !('subjects' in data)
+        || (data.subjects is list
+          && data.subjects.size() <= 30
+          && isValidSubjectAt(data.subjects, 0)
+          && isValidSubjectAt(data.subjects, 1)
+          && isValidSubjectAt(data.subjects, 2)
+          && isValidSubjectAt(data.subjects, 3)
+          && isValidSubjectAt(data.subjects, 4)
+          && isValidSubjectAt(data.subjects, 5)
+          && isValidSubjectAt(data.subjects, 6)
+          && isValidSubjectAt(data.subjects, 7)
+          && isValidSubjectAt(data.subjects, 8)
+          && isValidSubjectAt(data.subjects, 9)
+          && isValidSubjectAt(data.subjects, 10)
+          && isValidSubjectAt(data.subjects, 11)
+          && isValidSubjectAt(data.subjects, 12)
+          && isValidSubjectAt(data.subjects, 13)
+          && isValidSubjectAt(data.subjects, 14)
+          && isValidSubjectAt(data.subjects, 15)
+          && isValidSubjectAt(data.subjects, 16)
+          && isValidSubjectAt(data.subjects, 17)
+          && isValidSubjectAt(data.subjects, 18)
+          && isValidSubjectAt(data.subjects, 19)
+          && isValidSubjectAt(data.subjects, 20)
+          && isValidSubjectAt(data.subjects, 21)
+          && isValidSubjectAt(data.subjects, 22)
+          && isValidSubjectAt(data.subjects, 23)
+          && isValidSubjectAt(data.subjects, 24)
+          && isValidSubjectAt(data.subjects, 25)
+          && isValidSubjectAt(data.subjects, 26)
+          && isValidSubjectAt(data.subjects, 27)
+          && isValidSubjectAt(data.subjects, 28)
+          && isValidSubjectAt(data.subjects, 29));
+    }
+
+    function isValidStudentAttendance(data, recordId) {
+      let allowedFields = [
+        'id', 'date', 'studentId', 'studentName', 'branchId', 'batch',
+        'status', 'markedBy', 'markedByName', 'markedByRole', 'timestamp', 'updatedAt'
+      ];
+      let requiredFields = [
+        'id', 'date', 'studentId', 'studentName', 'branchId',
+        'status', 'markedBy', 'markedByName', 'markedByRole', 'timestamp', 'updatedAt'
+      ];
+      return hasOnlyAllowedFields(data, allowedFields)
+        && hasRequiredFields(data, requiredFields)
+        && isValidDateOnly(data.date)
+        && isNonBlankString(data.studentId, 64)
+        && data.id == recordId
+        && data.id == (data.date + '_' + data.studentId)
+        && isNonBlankString(data.studentName, 120)
+        && isNonBlankString(data.branchId, 64)
+        && isOptionalStringLen(data, 'batch', 0, 120)
+        && data.status in ['present', 'absent', 'late']
+        && isNonBlankString(data.markedBy, 64)
+        && data.markedBy.matches("^[^/]+$")
+        && data.markedBy != '.'
+        && data.markedBy != '..'
+        && isNonBlankString(data.markedByName, 120)
+        && data.markedByRole in ['ceo', 'head_teacher', 'teacher']
+        && data.timestamp is int
+        && data.timestamp > 0
+        && data.timestamp <= 9999999999999
+        && isValidIsoDate(data.updatedAt);
+    }
+
+    function isValidStudentAttendanceRefs(data, requireActiveStudent) {
+      let markerPath = /databases/$(database)/documents/users/$(data.markedBy);
+      let studentPath = /databases/$(database)/documents/users/$(data.studentId);
+      return exists(markerPath)
+        && get(markerPath).data.get('status', null) == 'active'
+        && get(markerPath).data.get('role', null) in ['ceo', 'head_teacher', 'teacher']
+        && get(markerPath).data.get('role', null) == data.markedByRole
+        && (data.markedByRole != 'teacher'
+          || get(markerPath).data.get('branchId', null) == data.branchId)
+        && exists(studentPath)
+        && get(studentPath).data.get('role', null) == 'student'
+        && get(studentPath).data.get('branchId', null) == data.branchId
+        && (!requireActiveStudent
+          || get(studentPath).data.get('status', null) == 'active');
+    }
+
+    function isValidTeacherAttendance(data, recordId) {
+      let allowedFields = [
+        'id', 'date', 'teacherId', 'teacherName', 'branchId', 'subjects',
+        'status', 'markedBy', 'markedByName', 'markedByRole', 'timestamp', 'updatedAt'
+      ];
+      let requiredFields = [
+        'id', 'date', 'teacherId', 'teacherName', 'branchId',
+        'status', 'markedBy', 'markedByName', 'markedByRole', 'timestamp', 'updatedAt'
+      ];
+      return hasOnlyAllowedFields(data, allowedFields)
+        && hasRequiredFields(data, requiredFields)
+        && isValidDateOnly(data.date)
+        && isNonBlankString(data.teacherId, 64)
+        && data.id == recordId
+        && data.id == (data.date + '_' + data.teacherId)
+        && isNonBlankString(data.teacherName, 120)
+        && (data.branchId == null || isNonBlankString(data.branchId, 64))
+        && isValidSubjectsList(data)
+        && data.status in ['present', 'absent', 'late']
+        && isNonBlankString(data.markedBy, 64)
+        && data.markedBy.matches("^[^/]+$")
+        && data.markedBy != '.'
+        && data.markedBy != '..'
+        && isNonBlankString(data.markedByName, 120)
+        && data.markedByRole in ['ceo', 'head_teacher']
+        && data.timestamp is int
+        && data.timestamp > 0
+        && data.timestamp <= 9999999999999
+        && isValidIsoDate(data.updatedAt);
+    }
+
+    function isValidTeacherAttendanceRefs(data) {
+      let markerPath = /databases/$(database)/documents/users/$(data.markedBy);
+      let teacherPath = /databases/$(database)/documents/users/$(data.teacherId);
+      return exists(markerPath)
+        && get(markerPath).data.get('status', null) == 'active'
+        && get(markerPath).data.get('role', null) in ['ceo', 'head_teacher']
+        && get(markerPath).data.get('role', null) == data.markedByRole
+        && exists(teacherPath)
+        && get(teacherPath).data.get('role', null) in ['teacher', 'head_teacher'];
+    }
+
     // ===============================================================
     // Collection Rules (Spark Plan — Schema & Integrity Enforced)
     // ===============================================================
@@ -762,7 +924,45 @@ service cloud.firestore {
       allow delete: if false;
     }
 
-    // 9. Default Deny Catch-All
+    // 9. Student Attendance (Spark plan — Schema & Ref Integrity Enforced)
+    //    LIMITATION: `allow read: if true;` because Spark plan has no custom JWT claims.
+    //    Quick Spark hardening: require `isSignedIn()` (`request.auth != null`) on read/create/update.
+    //    Blaze production hardening: restrict reads to `request.auth.token.role in ['ceo', 'head_teacher']`
+    //    or (`request.auth.token.role == 'teacher' && resource.data.branchId == request.auth.token.branchId`),
+    //    and bind `request.resource.data.markedBy == request.auth.uid` with role/branch from token claims.
+    match /studentAttendance/{recordId} {
+      allow read: if true;
+
+      allow create: if isValidStudentAttendance(request.resource.data, recordId)
+        && isValidStudentAttendanceRefs(request.resource.data, true);
+
+      allow update: if isValidStudentAttendance(request.resource.data, recordId)
+        && areImmutableFieldsUnchanged(['id', 'date', 'studentId', 'branchId'])
+        && isValidStudentAttendanceRefs(request.resource.data, false);
+
+      allow delete: if false;
+    }
+
+    // 10. Teacher Attendance (Spark plan — Admin-Only Marker Ref Integrity Enforced)
+    //     LIMITATION: `allow read: if true;` because Spark plan has no custom JWT claims.
+    //     Quick Spark hardening: require `isSignedIn()` (`request.auth != null`) on read/create/update.
+    //     Blaze production hardening: restrict read/create/update strictly to
+    //     `request.auth.token.role in ['ceo', 'head_teacher']` and bind
+    //     `request.resource.data.markedBy == request.auth.uid`.
+    match /teacherAttendance/{recordId} {
+      allow read: if true;
+
+      allow create: if isValidTeacherAttendance(request.resource.data, recordId)
+        && isValidTeacherAttendanceRefs(request.resource.data);
+
+      allow update: if isValidTeacherAttendance(request.resource.data, recordId)
+        && areImmutableFieldsUnchanged(['id', 'date', 'teacherId'])
+        && isValidTeacherAttendanceRefs(request.resource.data);
+
+      allow delete: if false;
+    }
+
+    // 11. Default Deny Catch-All
     match /{document=**} {
       allow read, write: if false;
     }

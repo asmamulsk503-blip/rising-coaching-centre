@@ -18,6 +18,28 @@ export type DueStatus = 'unpaid' | 'partial' | 'paid' | 'waived';
 
 export type PaymentMethod = 'cash' | 'upi' | 'bank_transfer' | 'card';
 
+export type AttendanceStatus = 'present' | 'absent' | 'late';
+
+export type AttendanceScope = 'students' | 'teachers';
+
+export interface AttendanceRecord {
+  id: string; // `${date}_${targetId}`
+  date: string; // YYYY-MM-DD (local date)
+  studentId?: string;
+  studentName?: string;
+  teacherId?: string;
+  teacherName?: string;
+  branchId: string | null;
+  batch?: string;
+  subjects?: string[];
+  status: AttendanceStatus;
+  markedBy: string; // Coaching ID of marker
+  markedByName: string;
+  markedByRole: UserRole;
+  timestamp: number; // Date.now()
+  updatedAt: string; // ISO string
+}
+
 export interface Branch {
   id: string;
   name: string;
@@ -138,6 +160,7 @@ export interface CoachingSettings {
 
 export type AppTab =
   | 'overview'
+  | 'attendance'
   | 'fees'
   | 'students'
   | 'branches'

@@ -11,6 +11,20 @@ export function getCurrentMonthKey(): string {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
 }
 
+export function getLocalTodayDate(): string {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+
+export function shiftLocalDate(dateKey: string, deltaDays: number): string {
+  const parts = dateKey.split('-').map(Number);
+  if (parts.length !== 3 || parts.some((n) => !Number.isFinite(n))) {
+    return getLocalTodayDate();
+  }
+  const d = new Date(parts[0], parts[1] - 1, parts[2] + deltaDays);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+
 export function getNextMonthKey(monthKey: string): string {
   const [y, m] = monthKey.split('-').map(Number);
   const d = new Date(y, m, 1);

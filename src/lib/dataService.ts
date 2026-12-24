@@ -15,6 +15,9 @@ import { signInAnonymously, signOut } from 'firebase/auth';
 import type {
   AppDataSnapshot,
   AppUser,
+  AttendanceRecord,
+  AttendanceScope,
+  AttendanceStatus,
   Branch,
   CoachingSettings,
   Due,
@@ -1065,3 +1068,175 @@ export async function updateSettings(patch: Partial<CoachingSettings>): Promise<
     { merge: true }
   );
 }
+
+// ========== ATTENDANCE MANAGEMENT (ROLE-GUARDED, FIRESTORE) ==========
+
+const ATTENDANCE_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+function isAttendanceAdmin(role: UserRole): boolean {
+  return role === 'ceo' || role === 'head_teacher';
+}
+
+function attendanceCollectionName(scope: AttendanceScope): 'studentAttendance' | 'teacherAttendance' {
+  return scope === 'teachers' ? 'teacherAttendance' : 'studentAttendance';
+}
+
+export function subscribeAttendanceForDate(
+  scope: AttendanceScope,
+  date: string,
+  actor: AppUser,
+  callback: (records: Record<string, AttendanceRecord>) => void,
+  onError?: (msg: string) => void
+): () => void {
+  if (!isFirebaseConfigured || !db) {
+    onError?.('Firebase is not configured. Add your VITE_FIREBASE_* environment variables.');
+    callback({});
+    return () => {};
+  }
+
+  if (!ATTENDANCE_DATE_RE.test(date)) {
+    callback({});
+    return () => {};
+  }
+
+  // Strict RBAC guard: students cannot access attendance management;
+  // non-admin teachers can NEVER read teacher attendance.
+  if (actor.role === 'student') {
+    callback({});
+    return () => {};
+  }
+  if (scope === 'teachers' && !isAttendanceAdmin(actor.role)) {
+    callback({});
+    return () => {};
+  }
+
+  const colName = attendanceCollectionName(scope);
+  // Single-field where('date', '==', date) avoids requiring composite indexes on Spark plan.
+  const q = query(collection(db, colName), where('date', '==', date));
+
+  return onSnapshot(
+    q,
+    (snap) => {
+      const map: Record<string, AttendanceRecord> = {};
+      snap.docs.forEach((docSnap) => {
+        const record = { id: docSnap.id, ...docSnap.data() } as AttendanceRecord;
+        // Scope branch teachers strictly to their assigned branch.
+        if (actor.role === 'teacher' && record.branchId !== actor.branchId) {
+          return;
+        }
+        const targetKey = scope === 'teachers' ? record.teacherId : record.studentId;
+        if (targetKey) {
+          map[targetKey] = record;
+        }
+      });
+      callback(map);
+    },
+    (err) => {
+      onError?.(err.message);
+    }
+  );
+}
+
+export interface AttendanceSaveEntry {
+  target: AppUser;
+  status: AttendanceStatus;
+}
+
+export async function saveAttendanceBatch(
+  scope: AttendanceScope,
+  date: string,
+  entries: AttendanceSaveEntry[],
+  actor: AppUser
+): Promise<number> {
+  const database = requireDb();
+
+  if (!ATTENDANCE_DATE_RE.test(date)) {
+    throw new Error('Select a valid date (YYYY-MM-DD).');
+  }
+  if (actor.role === 'student') {
+    throw new Error('Students do not have permission to mark attendance.');
+  }
+  if (scope === 'teachers' && !isAttendanceAdmin(actor.role)) {
+    throw new Error('Only CEO or Head Teacher can mark Teacher Attendance.');
+  }
+  if (entries.length === 0) {
+    return 0;
+  }
+
+  const colName = attendanceCollectionName(scope);
+  const nowIso = new Date().toISOString();
+  const ts = Date.now();
+
+  let batch = writeBatch(database);
+  let opsInBatch = 0;
+  let savedCount = 0;
+
+  for (const entry of entries) {
+    const { target, status } = entry;
+    if (!['present', 'absent', 'late'].includes(status)) {
+      throw new Error('Invalid attendance status.');
+    }
+
+    if (scope === 'students') {
+      if (target.role !== 'student') continue;
+      if (!target.branchId) {
+        throw new Error(`Student ${target.name} has no assigned branch.`);
+      }
+      if (actor.role === 'teacher' && target.branchId !== actor.branchId) {
+        throw new Error('Teachers can only mark attendance for students in their assigned branch.');
+      }
+    } else {
+      if (target.role !== 'teacher' && target.role !== 'head_teacher') continue;
+    }
+
+    const recordId = `${date}_${target.id}`;
+    const payload: AttendanceRecord =
+      scope === 'students'
+        ? {
+            id: recordId,
+            date,
+            studentId: target.id,
+            studentName: target.name,
+            branchId: target.branchId,
+            batch: target.batch?.trim() || undefined,
+            status,
+            markedBy: actor.id,
+            markedByName: actor.name,
+            markedByRole: actor.role,
+            timestamp: ts,
+            updatedAt: nowIso
+          }
+        : {
+            id: recordId,
+            date,
+            teacherId: target.id,
+            teacherName: target.name,
+            branchId: target.branchId ?? null,
+            subjects: target.subjects && target.subjects.length > 0 ? target.subjects : undefined,
+            status,
+            markedBy: actor.id,
+            markedByName: actor.name,
+            markedByRole: actor.role,
+            timestamp: ts,
+            updatedAt: nowIso
+          };
+
+    batch.set(doc(database, colName, recordId), cleanFirestorePayload(payload));
+    opsInBatch++;
+    savedCount++;
+
+    // Keep chunk size <= 8 to stay safely inside Firestore's 20-lookup rule budget per batch.
+    if (opsInBatch >= BATCH_CHUNK_SIZE) {
+      await batch.commit();
+      batch = writeBatch(database);
+      opsInBatch = 0;
+    }
+  }
+
+  if (opsInBatch > 0) {
+    await batch.commit();
+  }
+
+  return savedCount;
+}
+

@@ -1,10 +1,12 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
   Building2,
+  CalendarCheck,
   GraduationCap,
   IndianRupee,
   LayoutDashboard,
   LogOut,
+  Menu,
   Moon,
   Settings,
   Sun,
@@ -29,6 +31,7 @@ import { LoginView } from './components/LoginView';
 import { DeveloperWatermark } from './components/DeveloperWatermark';
 import { InstallPwaBanner } from './components/InstallPwaBanner';
 import { ToastStack } from './components/ToastStack';
+import { GlassDialog } from './components/GlassDialog';
 import {
   AutoDueRunModal,
   BranchModal,
@@ -42,6 +45,7 @@ import {
   type EditFeeTarget
 } from './components/ActionModals';
 import { OverviewPage } from './pages/OverviewPage';
+import { AttendancePage } from './pages/AttendancePage';
 import { FeesPage } from './pages/FeesPage';
 import { StudentsPage } from './pages/StudentsPage';
 import { BranchesPage } from './pages/BranchesPage';
@@ -84,6 +88,7 @@ export function App() {
   const [payDue, setPayDue] = useState<Due | null>(null);
   const [receiptPayment, setReceiptPayment] = useState<Payment | null>(null);
   const [autoDueOpen, setAutoDueOpen] = useState(false);
+  const [moreMenuOpen, setMoreMenuOpen] = useState(false);
 
   const pushToast = (title: string, tone: ToastMessage['tone'] = 'success', detail?: string) => {
     const id = generateId('TOAST');
@@ -123,11 +128,18 @@ export function App() {
     return unsub;
   }, [currentUser]);
 
-  // Honor PWA shortcut query params (?tab=fees etc.)
+  // Honor PWA shortcut query params (?tab=fees, ?tab=attendance, etc.)
   useEffect(() => {
     const tabParam = new URLSearchParams(window.location.search).get('tab') as AppTab | null;
     if (tabParam) setActiveTab(tabParam);
   }, []);
+
+  // Guard restricted routes if a student navigates via URL param.
+  useEffect(() => {
+    if (currentUser?.role === 'student' && activeTab === 'attendance') {
+      setActiveTab('overview');
+    }
+  }, [currentUser, activeTab]);
 
   const navItems = useMemo(() => {
     if (!currentUser) return [];
@@ -141,6 +153,7 @@ export function App() {
     if (currentUser.role === 'teacher') {
       return [
         { id: 'overview' as AppTab, label: 'Home', icon: LayoutDashboard },
+        { id: 'attendance' as AppTab, label: 'Attendance', icon: CalendarCheck },
         { id: 'fees' as AppTab, label: 'Fees', icon: IndianRupee },
         { id: 'students' as AppTab, label: 'Students', icon: GraduationCap },
         { id: 'profile' as AppTab, label: 'Profile', icon: UserRound }
@@ -148,6 +161,7 @@ export function App() {
     }
     return [
       { id: 'overview' as AppTab, label: 'Home', icon: LayoutDashboard },
+      { id: 'attendance' as AppTab, label: 'Attendance', icon: CalendarCheck },
       { id: 'fees' as AppTab, label: 'Fees', icon: IndianRupee },
       { id: 'students' as AppTab, label: 'Students', icon: GraduationCap },
       { id: 'branches' as AppTab, label: 'Branches', icon: Building2 },
@@ -157,11 +171,13 @@ export function App() {
   }, [currentUser]);
 
   const navigate = (tab: AppTab) => {
+    setMoreMenuOpen(false);
     if (tab === activeTab) return;
     withViewTransition(() => setActiveTab(tab), 'page-heading');
   };
 
   const handleLogout = async () => {
+    setMoreMenuOpen(false);
     await logoutSession();
     setActiveTab('overview');
     setSelectedBranchId('ALL');
@@ -169,8 +185,12 @@ export function App() {
 
   const toggleTheme = () => setTheme((t) => (t === 'dark' ? 'light' : 'dark'));
 
-  // Mobile dock shows max 5 crisp buttons
-  const mobileDockItems = navItems.slice(0, 5);
+  // Mobile dock shows max 5 crisp buttons; when more than 5 exist, the 5th opens a glass sheet
+  const hasOverflowTabs = navItems.length > 5;
+  const mobileDockItems = hasOverflowTabs ? navItems.slice(0, 4) : navItems;
+  const overflowItems = hasOverflowTabs ? navItems.slice(4) : [];
+  const isOverflowActive =
+    hasOverflowTabs && (overflowItems.some((item) => item.id === activeTab) || activeTab === 'profile');
 
   if (!authReady) {
     return (
@@ -342,6 +362,15 @@ export function App() {
                 />
               )}
 
+              {activeTab === 'attendance' && currentUser.role !== 'student' && (
+                <AttendancePage
+                  user={currentUser}
+                  data={data}
+                  selectedBranchId={selectedBranchId}
+                  onToast={pushToast}
+                />
+              )}
+
               {activeTab === 'fees' && (
                 <FeesPage
                   user={currentUser}
@@ -417,6 +446,7 @@ export function App() {
       <nav className="bottom-dock" aria-label="Bottom Navigation">
         {mobileDockItems.map((item) => {
           const Icon = item.icon;
+          const shortLabel = item.id === 'attendance' ? 'Attend.' : item.label;
           return (
             <button
               key={item.id}
@@ -426,11 +456,73 @@ export function App() {
               onClick={() => navigate(item.id)}
             >
               <Icon size={20} aria-hidden="true" />
-              <span>{item.label}</span>
+              <span>{shortLabel}</span>
             </button>
           );
         })}
+        {hasOverflowTabs && (
+          <button
+            type="button"
+            className="dock-btn"
+            aria-current={isOverflowActive ? 'page' : undefined}
+            aria-expanded={moreMenuOpen}
+            onClick={() => setMoreMenuOpen(true)}
+          >
+            <Menu size={20} aria-hidden="true" />
+            <span>More</span>
+          </button>
+        )}
       </nav>
+
+      {/* Overflow navigation bottom sheet for mobile admins */}
+      {hasOverflowTabs && (
+        <GlassDialog
+          open={moreMenuOpen}
+          onClose={() => setMoreMenuOpen(false)}
+          title="More"
+          subtitle={`${currentUser.name} · ${ROLE_LABELS[currentUser.role]}`}
+        >
+          <div className="more-sheet-list">
+            {overflowItems.map((item) => {
+              const Icon = item.icon;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  className="more-sheet-item"
+                  aria-current={activeTab === item.id ? 'page' : undefined}
+                  onClick={() => navigate(item.id)}
+                >
+                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.7rem' }}>
+                    <Icon size={18} aria-hidden="true" />
+                    <span>{item.label}</span>
+                  </span>
+                </button>
+              );
+            })}
+            <button
+              type="button"
+              className="more-sheet-item"
+              aria-current={activeTab === 'profile' ? 'page' : undefined}
+              onClick={() => navigate('profile')}
+            >
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.7rem' }}>
+                <UserRound size={18} aria-hidden="true" />
+                <span>Profile</span>
+              </span>
+            </button>
+            <button
+              type="button"
+              className="btn btn-danger"
+              style={{ marginTop: '0.4rem', width: '100%' }}
+              onClick={() => void handleLogout()}
+            >
+              <LogOut size={16} aria-hidden="true" />
+              <span>Sign Out</span>
+            </button>
+          </div>
+        </GlassDialog>
+      )}
 
       {/* Modals */}
       {data && (

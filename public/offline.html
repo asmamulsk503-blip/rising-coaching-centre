@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <title>Offline — Rising Coaching Centre</title>
+    <style>
+      :root { color-scheme: light dark; font-family: -apple-system, BlinkMacSystemFont, "Plus Jakarta Sans", sans-serif; }
+      body {
+        margin: 0;
+        min-height: 100dvh;
+        display: grid;
+        place-items: center;
+        padding: 1.5rem;
+        background: linear-gradient(145deg, #e8f1ff 0%, #f5f9ff 50%, #e5f6f0 100%);
+        color: #0d1b2a;
+      }
+      @media (prefers-color-scheme: dark) {
+        body {
+          background: linear-gradient(145deg, #07101f 0%, #0d1a30 55%, #081e22 100%);
+          color: #f0f6ff;
+        }
+      }
+      .card {
+        max-width: 24rem;
+        padding: 2rem;
+        border-radius: 1.75rem;
+        text-align: center;
+        background: rgb(255 255 255 / 0.72);
+        backdrop-filter: blur(22px) saturate(170%);
+        border: 1px solid rgb(255 255 255 / 0.85);
+        box-shadow: 0 20px 50px rgb(13 27 42 / 0.12);
+      }
+      @media (prefers-color-scheme: dark) {
+        .card {
+          background: rgb(18 32 54 / 0.72);
+          border-color: rgb(255 255 255 / 0.14);
+        }
+      }
+      img {
+        width: 82px;
+        height: 82px;
+        object-fit: contain;
+        background: #ffffff;
+        padding: 4px;
+        border-radius: 22px;
+        box-shadow: 0 8px 24px rgb(13 27 42 / 0.14);
+        margin-block-end: 1rem;
+      }
+      h1 { margin: 0 0 0.5rem; font-size: 1.35rem; letter-spacing: -0.02em; }
+      p { margin: 0 0 1.25rem; opacity: 0.78; line-height: 1.5; }
+      button {
+        border: 0;
+        border-radius: 999px;
+        padding: 0.75rem 1.5rem;
+        background: #0066d6;
+        color: #fff;
+        font-weight: 600;
+        font-size: 0.95rem;
+        cursor: pointer;
+      }
+    </style>
+  </head>
+  <body>
+    <main class="card">
+      <img src="/logo.png" alt="Rising Coaching Centre" />
+      <h1>You are offline</h1>
+      <p>Please check your internet connection to sync the latest fees, dues, and branch records.</p>
+      <button type="button" onclick="location.reload()">Try Again</button>
+    </main>
+  </body>
+</html>

@@ -1,0 +1,14 @@
+.git/
+.env*
+functions/
+.firebase/
+.next/cache/
+node_modules/.cache/
+.cache/
+.turbo/
+coverage/
+*.map
+*.d.ts
+*.tsbuildinfo
+*.log
+.DS_Store

@@ -32,11 +32,12 @@ Supports **soft delete** via `status: "active" | "closed"`.
 - `canEditFee`: boolean (dedicated **Edit Fee** permission flag)
 - `joinedAt`, `updatedAt`: date / ISO strings
 
-### 3. `authCredentials/{userId}` *(Server-Only — NO client read/write!)*
-Stores hashed PINs exclusively for Cloud Functions `loginWithPin`.
-- `pinHash`: salted `scrypt` hex digest
-- `pinSalt`: random 16-byte hex salt
-- `failedAttempts`: number (brute-force protection)
+### 3. `authCredentials/{userId}`
+Stores salted PIN hashes for custom Coaching ID + PIN login (no email required).
+- `pinHash`: salted `PBKDF2-SHA256` 64-char hex digest (or `scrypt` if upgraded to optional Blaze Cloud Functions)
+- `pinSalt`: random 16-byte (32-char) hex salt
+- `algorithm`: `"pbkdf2-sha256"`
+- `failedAttempts`: number (5-attempt brute-force lockout protection)
 - `lockedUntil`: ISO string | null
 - `updatedAt`: ISO string
 

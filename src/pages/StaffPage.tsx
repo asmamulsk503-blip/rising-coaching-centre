@@ -47,16 +47,24 @@ export function StaffPage({
 
   const toggleEditFeePerm = async (member: AppUser) => {
     if (member.role === 'ceo') return;
-    const next = !member.canEditFee;
-    await updateUserProfile(member.id, { canEditFee: next });
-    onToast(`Edit Fee permission ${next ? 'granted to' : 'revoked from'} ${member.name}`);
+    try {
+      const next = !member.canEditFee;
+      await updateUserProfile(member.id, { canEditFee: next });
+      onToast(`Edit Fee permission ${next ? 'granted to' : 'revoked from'} ${member.name}`);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Unable to update permission.');
+    }
   };
 
   const toggleActive = async (member: AppUser) => {
     if (member.id === user.id || member.role === 'ceo') return;
-    const next = member.status === 'active' ? 'inactive' : 'active';
-    await updateUserProfile(member.id, { status: next });
-    onToast(`${member.name} marked ${next}`);
+    try {
+      const next = member.status === 'active' ? 'inactive' : 'active';
+      await updateUserProfile(member.id, { status: next });
+      onToast(`${member.name} marked ${next}`);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Unable to update staff status.');
+    }
   };
 
   return (

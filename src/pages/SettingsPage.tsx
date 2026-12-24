@@ -1,9 +1,8 @@
-import { useState, type FormEvent } from 'react';
-import { CalendarClock, Database, RotateCcw, Save, ShieldCheck } from 'lucide-react';
+import { useEffect, useState, type FormEvent } from 'react';
+import { CalendarClock, Save } from 'lucide-react';
 import type { AppDataSnapshot, AppUser } from '../types/models';
 import { formatDateTime, formatINR } from '../lib/format';
-import { resetSandboxData, updateSettings } from '../lib/dataService';
-import { isFirebaseConfigured } from '../lib/firebase';
+import { updateSettings } from '../lib/dataService';
 
 interface SettingsPageProps {
   user: AppUser;
@@ -20,6 +19,14 @@ export function SettingsPage({ user, data, onOpenAutoDue, onToast }: SettingsPag
   const [phone, setPhone] = useState(data.settings.contactPhone);
   const [saving, setSaving] = useState(false);
 
+  useEffect(() => {
+    setCentreName(data.settings.centreName);
+    setTagline(data.settings.tagline);
+    setGlobalFee(String(data.settings.globalMonthlyFeeDefault));
+    setDueDay(String(data.settings.dueDayOfMonth));
+    setPhone(data.settings.contactPhone);
+  }, [data.settings]);
+
   const handleSave = async (e: FormEvent) => {
     e.preventDefault();
     setSaving(true);
@@ -27,11 +34,13 @@ export function SettingsPage({ user, data, onOpenAutoDue, onToast }: SettingsPag
       await updateSettings({
         centreName: centreName.trim() || 'Rising Coaching Centre',
         tagline: tagline.trim(),
-        globalMonthlyFeeDefault: Number(globalFee) || 1200,
+        globalMonthlyFeeDefault: Math.max(0, Number(globalFee) || 0),
         dueDayOfMonth: Math.min(28, Math.max(1, Number(dueDay) || 10)),
         contactPhone: phone.trim()
       });
       onToast('Centre settings updated');
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Unable to save settings');
     } finally {
       setSaving(false);
     }
@@ -41,8 +50,8 @@ export function SettingsPage({ user, data, onOpenAutoDue, onToast }: SettingsPag
     <>
       <section className="page-header">
         <div>
-          <h1 id="page-heading" tabIndex={-1}>Settings &amp; Automation</h1>
-          <p>Global billing defaults, automatic monthly due scheduler logs, and connection status.</p>
+          <h1 id="page-heading" tabIndex={-1}>Settings &amp; Billing Runs</h1>
+          <p>Configure centre defaults and generate monthly dues directly into your live database.</p>
         </div>
         <button type="button" className="btn btn-primary" onClick={onOpenAutoDue}>
           <CalendarClock size={16} />
@@ -81,62 +90,30 @@ export function SettingsPage({ user, data, onOpenAutoDue, onToast }: SettingsPag
           </button>
         </form>
 
-        <div className="list-stack">
-          <section className="glass-card">
-            <div className="flex-row" style={{ marginBottom: '0.5rem' }}>
-              <Database size={18} style={{ color: 'var(--accent)' }} />
-              <h2 style={{ fontSize: '1.02rem' }}>Backend Sync Mode</h2>
-            </div>
-            <span className={`badge ${isFirebaseConfigured ? 'badge-success' : 'badge-info'}`} style={{ marginBottom: '0.6rem' }}>
-              <ShieldCheck size={13} />
-              {isFirebaseConfigured ? 'Live Cloud Sync Connected' : 'Local Interactive Sandbox'}
-            </span>
-            <p className="record-meta" style={{ lineHeight: 1.55 }}>
-              {isFirebaseConfigured
-                ? 'Connected to live database with real-time updates, role-based security rules, and scheduled monthly auto-due generation.'
-                : 'Running with full local persistence so you can test every role, branch soft-close, Edit Fee audit log, and auto-due run immediately. Add your .env Firebase keys to go live.'}
-            </p>
-            {!isFirebaseConfigured && (
-              <button
-                type="button"
-                className="btn btn-glass btn-sm"
-                style={{ marginTop: '0.85rem' }}
-                onClick={() => {
-                  resetSandboxData();
-                  onToast('Sandbox sample data reset to defaults');
-                }}
-              >
-                <RotateCcw size={14} />
-                Reset Demo Data
-              </button>
-            )}
-          </section>
-
-          <section className="glass-card">
-            <div className="flex-row" style={{ marginBottom: '0.65rem' }}>
-              <CalendarClock size={18} style={{ color: 'var(--accent)' }} />
-              <h2 style={{ fontSize: '1.02rem' }}>Auto-Due Run History</h2>
-            </div>
-            <div className="list-stack">
-              {data.dueGenerationLogs.length === 0 ? (
-                <p className="record-meta">No auto-due runs logged yet.</p>
-              ) : (
-                data.dueGenerationLogs.slice(0, 6).map((log) => (
-                  <div key={log.id} className="glass-subcard">
-                    <div className="flex-between">
-                      <strong>{log.month}</strong>
-                      <span className="badge badge-accent">{log.triggerType}</span>
-                    </div>
-                    <div className="record-meta" style={{ marginTop: 4 }}>
-                      Generated {log.generatedCount} ({formatINR(log.totalAmountGenerated)}) · Skipped {log.skippedExistingCount} existing, {log.skippedClosedBranchCount} closed
-                    </div>
-                    <div className="record-meta">{formatDateTime(log.executedAt)}</div>
+        <section className="glass-card">
+          <div className="flex-row" style={{ marginBottom: '0.65rem' }}>
+            <CalendarClock size={18} style={{ color: 'var(--accent)' }} />
+            <h2 style={{ fontSize: '1.02rem' }}>Monthly Due Run History</h2>
+          </div>
+          <div className="list-stack">
+            {data.dueGenerationLogs.length === 0 ? (
+              <p className="record-meta">No monthly due runs logged yet. Click &ldquo;Run Monthly Dues&rdquo; to generate the first cycle.</p>
+            ) : (
+              data.dueGenerationLogs.slice(0, 8).map((log) => (
+                <div key={log.id} className="glass-subcard">
+                  <div className="flex-between">
+                    <strong>{log.month}</strong>
+                    <span className="badge badge-accent">{log.triggerType}</span>
                   </div>
-                ))
-              )}
-            </div>
-          </section>
-        </div>
+                  <div className="record-meta" style={{ marginTop: 4 }}>
+                    Generated {log.generatedCount} ({formatINR(log.totalAmountGenerated)}) · Skipped {log.skippedExistingCount} existing, {log.skippedClosedBranchCount} closed
+                  </div>
+                  <div className="record-meta">{formatDateTime(log.executedAt)}</div>
+                </div>
+              ))
+            )}
+          </div>
+        </section>
       </div>
     </>
   );

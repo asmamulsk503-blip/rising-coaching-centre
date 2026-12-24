@@ -629,10 +629,14 @@ export function ManualDueModal({
       <form onSubmit={handleSubmit}>
         <div className="field">
           <label htmlFor="md-student">Student</label>
-          <select id="md-student" className="select" value={studentId} onChange={(e) => setStudentId(e.target.value)} required>
-            {students.map((s) => (
-              <option key={s.id} value={s.id}>{s.name} ({s.id})</option>
-            ))}
+          <select id="md-student" className="select" value={studentId} onChange={(e) => setStudentId(e.target.value)} required disabled={students.length === 0}>
+            {students.length === 0 ? (
+              <option value="">No students added yet — add a student first</option>
+            ) : (
+              students.map((s) => (
+                <option key={s.id} value={s.id}>{s.name} ({s.id})</option>
+              ))
+            )}
           </select>
         </div>
         <div className="form-row form-row-2">
@@ -1086,7 +1090,7 @@ export function AutoDueRunModal({
       <form onSubmit={handleRun}>
         <div className="glass-subcard" style={{ marginBottom: '1rem' }}>
           <p style={{ fontSize: '0.86rem', color: 'var(--text-secondary)' }}>
-            In production, this exact batch runs automatically on the <strong>1st of every month at 12:05 AM IST</strong> via Firebase Cloud Scheduler. Closed branches and inactive students are skipped automatically.
+            Generates monthly tuition dues for all active students in active branches directly into your live Firestore database. Already-billed students and closed branches are skipped automatically.
           </p>
         </div>
         <div className="field">

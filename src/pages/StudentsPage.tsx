@@ -58,9 +58,13 @@ export function StudentsPage({
   });
 
   const handleToggleActive = async (student: AppUser) => {
-    const next = student.status === 'active' ? 'inactive' : 'active';
-    await updateUserProfile(student.id, { status: next });
-    onToast(`${student.name} marked ${next}`);
+    try {
+      const next = student.status === 'active' ? 'inactive' : 'active';
+      await updateUserProfile(student.id, { status: next });
+      onToast(`${student.name} marked ${next}`);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Unable to update student status.');
+    }
   };
 
   return (

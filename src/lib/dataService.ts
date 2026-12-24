@@ -1,18 +1,17 @@
 import {
   collection,
   doc,
+  getDoc,
+  getDocs,
   onSnapshot,
   query,
   setDoc,
   updateDoc,
   where,
   writeBatch,
-  orderBy,
-  limit,
   type Unsubscribe
 } from 'firebase/firestore';
-import { signInWithCustomToken, signOut, onAuthStateChanged } from 'firebase/auth';
-import { httpsCallable } from 'firebase/functions';
+import { signInAnonymously, signOut } from 'firebase/auth';
 import type {
   AppDataSnapshot,
   AppUser,
@@ -26,8 +25,8 @@ import type {
   PaymentMethod,
   UserRole
 } from '../types/models';
-import { auth, db, functions, isFirebaseConfigured } from './firebase';
-import { createInitialSeed, SANDBOX_INITIAL_PINS } from './seedData';
+import { auth, db, isFirebaseConfigured } from './firebase';
+import { hashPin, isValidPinFormat, verifyPin } from './pinAuth';
 import {
   computeDueStatus,
   generateId,
@@ -36,110 +35,230 @@ import {
   normalizeUserId
 } from './format';
 
-const STORAGE_DATA_KEY = 'rcc_sandbox_data_v1';
-const STORAGE_PINS_KEY = 'rcc_sandbox_pins_v1';
-const STORAGE_SESSION_KEY = 'rcc_sandbox_session_v1';
+const SESSION_USER_KEY = 'rcc_active_user_id_v2';
+const MAX_FAILED_ATTEMPTS = 5;
+const LOCKOUT_MS = 15 * 60 * 1000;
+// Firestore Security Rules allow up to 20 get()/exists() lookups per batch.
+// Keeping chunks at 8 guarantees unlimited students bill cleanly on Spark plan.
+const BATCH_CHUNK_SIZE = 8;
 
-type SandboxStore = {
-  data: AppDataSnapshot;
-  pins: Record<string, string>;
+export const INITIAL_CEO_ID = 'RCC-CEO-001';
+export const INITIAL_CEO_NAME = 'Asmamul Sk';
+export const INITIAL_CEO_PHONE = '9749949417';
+
+export const DEFAULT_COACHING_SETTINGS: CoachingSettings = {
+  centreName: 'Rising Coaching Centre',
+  tagline: 'Learn Today, Lead Tomorrow',
+  globalMonthlyFeeDefault: 1200,
+  dueDayOfMonth: 10,
+  autoDueScheduleLabel: 'Manual monthly run from CEO Dashboard',
+  currencySymbol: '₹',
+  contactPhone: INITIAL_CEO_PHONE,
+  updatedAt: ''
 };
 
-const listeners = new Set<() => void>();
-function emitChange() {
-  listeners.forEach((fn) => fn());
+interface AuthCredentialRecord {
+  pinHash: string;
+  pinSalt: string;
+  algorithm: 'pbkdf2-sha256';
+  failedAttempts: number;
+  lockedUntil: string | null;
+  updatedAt: string;
 }
 
-function loadSandbox(): SandboxStore {
-  try {
-    const rawData = localStorage.getItem(STORAGE_DATA_KEY);
-    const rawPins = localStorage.getItem(STORAGE_PINS_KEY);
-    if (rawData && rawPins) {
-      return {
-        data: JSON.parse(rawData) as AppDataSnapshot,
-        pins: JSON.parse(rawPins) as Record<string, string>
-      };
+const sessionListeners = new Set<() => void>();
+function emitSessionChange() {
+  sessionListeners.forEach((fn) => fn());
+}
+
+/**
+ * Strips `undefined` keys so Firestore never rejects writes with
+ * "Unsupported field value: undefined".
+ */
+function cleanFirestorePayload<T extends object>(obj: T): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(obj as Record<string, unknown>)) {
+    if (v !== undefined) {
+      out[k] = v;
     }
-  } catch {
-    // Reset cleanly if corrupted
   }
-  const seed = createInitialSeed();
-  const store: SandboxStore = {
-    data: seed,
-    pins: { ...SANDBOX_INITIAL_PINS }
-  };
-  saveSandbox(store);
-  return store;
+  return out;
 }
 
-function saveSandbox(store: SandboxStore) {
-  localStorage.setItem(STORAGE_DATA_KEY, JSON.stringify(store.data));
-  localStorage.setItem(STORAGE_PINS_KEY, JSON.stringify(store.pins));
-  emitChange();
+function requireDb() {
+  if (!isFirebaseConfigured || !db) {
+    throw new Error(
+      'Firebase is not configured. Set VITE_FIREBASE_* environment variables and rebuild.'
+    );
+  }
+  return db;
 }
 
-export function resetSandboxData() {
-  if (isFirebaseConfigured) return;
-  const seed = createInitialSeed();
-  saveSandbox({ data: seed, pins: { ...SANDBOX_INITIAL_PINS } });
+/**
+ * Optionally establishes a Firebase Anonymous Auth session when enabled
+ * in Firebase Console -> Authentication -> Sign-in method.
+ * Never blocks login if Anonymous Auth is disabled in a Spark setup.
+ */
+async function ensureAuthSessionIfAvailable(): Promise<void> {
+  if (!auth || auth.currentUser) return;
+  try {
+    await signInAnonymously(auth);
+  } catch {
+    // Proceed — if Firestore rules require request.auth != null, the subsequent
+    // Firestore read/write will surface a clear permission error.
+  }
 }
 
 export function getStoredSessionUserId(): string | null {
   try {
-    return localStorage.getItem(STORAGE_SESSION_KEY);
+    return localStorage.getItem(SESSION_USER_KEY);
   } catch {
     return null;
   }
 }
 
+function setStoredSessionUserId(userId: string | null) {
+  try {
+    if (userId) {
+      localStorage.setItem(SESSION_USER_KEY, userId);
+    } else {
+      localStorage.removeItem(SESSION_USER_KEY);
+    }
+  } catch {
+    // ignore storage errors
+  }
+  emitSessionChange();
+}
+
+// ========== FIRST-TIME CEO CHECK & SETUP (NO DEMO DATA) ==========
+
+export async function checkCeoInitialized(): Promise<{ initialized: boolean; error?: string }> {
+  if (!isFirebaseConfigured || !db) {
+    return { initialized: false, error: 'Firebase environment variables are missing.' };
+  }
+  try {
+    await ensureAuthSessionIfAvailable();
+    const ceoSnap = await getDoc(doc(db, 'users', INITIAL_CEO_ID));
+    return { initialized: ceoSnap.exists() };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return { initialized: true, error: msg };
+  }
+}
+
+export async function setupInitialCeo(pin: string, phone = INITIAL_CEO_PHONE): Promise<AppUser> {
+  const database = requireDb();
+  const cleanPin = pin.trim();
+  if (!isValidPinFormat(cleanPin)) {
+    throw new Error('Choose a 4 to 8 digit numeric PIN.');
+  }
+
+  await ensureAuthSessionIfAvailable();
+
+  const ceoRef = doc(database, 'users', INITIAL_CEO_ID);
+  const existing = await getDoc(ceoRef);
+  if (existing.exists()) {
+    throw new Error('CEO account (RCC-CEO-001) is already set up. Please sign in.');
+  }
+
+  const now = new Date().toISOString();
+  const { hash, salt, algorithm } = await hashPin(cleanPin);
+
+  const ceoUser: AppUser = {
+    id: INITIAL_CEO_ID,
+    name: INITIAL_CEO_NAME,
+    role: 'ceo',
+    status: 'active',
+    branchId: null,
+    phone: phone.trim() || INITIAL_CEO_PHONE,
+    canEditFee: true,
+    joinedAt: now.slice(0, 10),
+    updatedAt: now
+  };
+
+  const cred: AuthCredentialRecord = {
+    pinHash: hash,
+    pinSalt: salt,
+    algorithm,
+    failedAttempts: 0,
+    lockedUntil: null,
+    updatedAt: now
+  };
+
+  const settings: CoachingSettings = {
+    ...DEFAULT_COACHING_SETTINGS,
+    contactPhone: ceoUser.phone,
+    updatedAt: now
+  };
+
+  const batch = writeBatch(database);
+  batch.set(ceoRef, cleanFirestorePayload(ceoUser));
+  batch.set(doc(database, 'authCredentials', INITIAL_CEO_ID), cred);
+  batch.set(doc(database, 'settings', 'coaching'), settings, { merge: true });
+  await batch.commit();
+
+  setStoredSessionUserId(ceoUser.id);
+  return ceoUser;
+}
+
+// ========== SESSION & REAL-TIME FIRESTORE SUBSCRIPTIONS ==========
+
 export function subscribeSession(
   callback: (user: AppUser | null, authReady: boolean) => void
 ): () => void {
-  if (isFirebaseConfigured && auth && db) {
-    let userDocUnsub: Unsubscribe | null = null;
-    const authUnsub = onAuthStateChanged(auth, (fbUser) => {
-      if (userDocUnsub) {
-        userDocUnsub();
-        userDocUnsub = null;
-      }
-      if (!fbUser) {
-        callback(null, true);
-        return;
-      }
-      userDocUnsub = onSnapshot(
-        doc(db!, 'users', fbUser.uid),
-        (snap) => {
-          if (snap.exists()) {
-            const profile = { id: snap.id, ...snap.data() } as AppUser;
-            if (profile.status === 'active') {
-              callback(profile, true);
-            } else {
-              callback(null, true);
-            }
-          } else {
-            callback(null, true);
-          }
-        },
-        () => callback(null, true)
-      );
-    });
-    return () => {
-      authUnsub();
-      if (userDocUnsub) userDocUnsub();
-    };
+  if (!isFirebaseConfigured || !db) {
+    callback(null, true);
+    return () => {};
   }
 
-  // Sandbox mode
-  const notify = () => {
+  const database = db;
+  let userDocUnsub: Unsubscribe | null = null;
+  let active = true;
+
+  const sync = async () => {
+    if (userDocUnsub) {
+      userDocUnsub();
+      userDocUnsub = null;
+    }
+
     const uid = getStoredSessionUserId();
-    const store = loadSandbox();
-    const user = uid ? store.data.users.find((u) => u.id === uid && u.status === 'active') ?? null : null;
-    callback(user, true);
+    if (!uid) {
+      if (active) callback(null, true);
+      return;
+    }
+
+    await ensureAuthSessionIfAvailable();
+    if (!active) return;
+
+    userDocUnsub = onSnapshot(
+      doc(database, 'users', uid),
+      (snap) => {
+        if (!active) return;
+        if (snap.exists()) {
+          const profile = { id: snap.id, ...snap.data() } as AppUser;
+          if (profile.status === 'active') {
+            callback(profile, true);
+            return;
+          }
+        }
+        setStoredSessionUserId(null);
+        callback(null, true);
+      },
+      () => {
+        if (!active) return;
+        setStoredSessionUserId(null);
+        callback(null, true);
+      }
+    );
   };
-  notify();
-  listeners.add(notify);
+
+  void sync();
+  sessionListeners.add(sync);
+
   return () => {
-    listeners.delete(notify);
+    active = false;
+    sessionListeners.delete(sync);
+    if (userDocUnsub) userDocUnsub();
   };
 }
 
@@ -148,216 +267,231 @@ export function subscribeAppData(
   callback: (snapshot: AppDataSnapshot) => void,
   onError?: (msg: string) => void
 ): () => void {
-  if (isFirebaseConfigured && db) {
-    const database = db;
-    const isGlobal = currentUser.role === 'ceo' || currentUser.role === 'head_teacher';
-    const isStudent = currentUser.role === 'student';
-
-    const state: AppDataSnapshot = {
-      mode: 'firebase',
-      branches: [],
-      users: [],
-      dues: [],
-      payments: [],
-      feeEditLogs: [],
-      dueGenerationLogs: [],
-      settings: createInitialSeed().settings
-    };
-
-    const emit = () => callback({ ...state });
-    const unsubs: Unsubscribe[] = [];
-    const handleErr = (label: string) => (err: Error) => onError?.(`${label}: ${err.message}`);
-
-    // Branches (all authenticated staff/students can read active/branch labels)
-    unsubs.push(
-      onSnapshot(
-        collection(database, 'branches'),
-        (snap) => {
-          state.branches = snap.docs.map((d) => ({ id: d.id, ...d.data() } as Branch));
-          emit();
-        },
-        handleErr('Branches')
-      )
-    );
-
-    // Settings
-    unsubs.push(
-      onSnapshot(
-        doc(database, 'settings', 'coaching'),
-        (snap) => {
-          if (snap.exists()) {
-            state.settings = snap.data() as CoachingSettings;
-            emit();
-          }
-        },
-        handleErr('Settings')
-      )
-    );
-
-    // Users (teachers only query students in their branch — own profile comes from session)
-    const usersQuery = isGlobal
-      ? collection(database, 'users')
-      : isStudent
-        ? query(collection(database, 'users'), where('id', '==', currentUser.id))
-        : query(
-            collection(database, 'users'),
-            where('role', '==', 'student'),
-            where('branchId', '==', currentUser.branchId)
-          );
-
-    unsubs.push(
-      onSnapshot(
-        usersQuery,
-        (snap) => {
-          const loaded = snap.docs.map((d) => ({ id: d.id, ...d.data() } as AppUser));
-          if (!isGlobal && !isStudent && !loaded.some((u) => u.id === currentUser.id)) {
-            loaded.push(currentUser);
-          }
-          state.users = loaded;
-          emit();
-        },
-        handleErr('Users')
-      )
-    );
-
-    // Dues
-    const duesQuery = isGlobal
-      ? query(collection(database, 'dues'), orderBy('createdAt', 'desc'), limit(500))
-      : isStudent
-        ? query(collection(database, 'dues'), where('studentId', '==', currentUser.id))
-        : query(collection(database, 'dues'), where('branchId', '==', currentUser.branchId));
-
-    unsubs.push(
-      onSnapshot(
-        duesQuery,
-        (snap) => {
-          state.dues = snap.docs
-            .map((d) => ({ id: d.id, ...d.data() } as Due))
-            .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
-          emit();
-        },
-        handleErr('Dues')
-      )
-    );
-
-    // Payments
-    const paymentsQuery = isGlobal
-      ? query(collection(database, 'payments'), orderBy('collectedAt', 'desc'), limit(500))
-      : isStudent
-        ? query(collection(database, 'payments'), where('studentId', '==', currentUser.id))
-        : query(collection(database, 'payments'), where('branchId', '==', currentUser.branchId));
-
-    unsubs.push(
-      onSnapshot(
-        paymentsQuery,
-        (snap) => {
-          state.payments = snap.docs
-            .map((d) => ({ id: d.id, ...d.data() } as Payment))
-            .sort((a, b) => b.collectedAt.localeCompare(a.collectedAt));
-          emit();
-        },
-        handleErr('Payments')
-      )
-    );
-
-    // Audit Logs (staff only; teachers restricted to student fee logs only)
-    if (!isStudent) {
-      const editLogsQuery = isGlobal
-        ? query(collection(database, 'feeEditLogs'), orderBy('editedAt', 'desc'), limit(200))
-        : query(
-            collection(database, 'feeEditLogs'),
-            where('branchId', '==', currentUser.branchId),
-            where('targetType', 'in', ['student_due', 'student_base_fee'])
-          );
-      unsubs.push(
-        onSnapshot(
-          editLogsQuery,
-          (snap) => {
-            state.feeEditLogs = snap.docs
-              .map((d) => ({ id: d.id, ...d.data() } as FeeEditLog))
-              .sort((a, b) => b.editedAt.localeCompare(a.editedAt));
-            emit();
-          },
-          handleErr('Fee Edit Logs')
-        )
-      );
-    }
-
-    // Monthly auto-due run logs (CEO & Head Teacher)
-    if (isGlobal) {
-      unsubs.push(
-        onSnapshot(
-          query(collection(database, 'dueGenerationLogs'), orderBy('executedAt', 'desc'), limit(50)),
-          (snap) => {
-            state.dueGenerationLogs = snap.docs.map((d) => ({ id: d.id, ...d.data() } as DueGenerationLog));
-            emit();
-          },
-          handleErr('Auto-Due Logs')
-        )
-      );
-    }
-
-    return () => unsubs.forEach((u) => u());
+  if (!isFirebaseConfigured || !db) {
+    onError?.('Firebase is not configured. Add your VITE_FIREBASE_* environment variables.');
+    return () => {};
   }
 
-  // Sandbox mode
-  const notify = () => {
-    const store = loadSandbox();
-    callback({ ...store.data });
+  const database = db;
+  const isGlobal = currentUser.role === 'ceo' || currentUser.role === 'head_teacher';
+  const isStudent = currentUser.role === 'student';
+
+  const state: AppDataSnapshot = {
+    branches: [],
+    users: [],
+    dues: [],
+    payments: [],
+    feeEditLogs: [],
+    dueGenerationLogs: [],
+    settings: { ...DEFAULT_COACHING_SETTINGS }
   };
-  notify();
-  listeners.add(notify);
-  return () => {
-    listeners.delete(notify);
-  };
+
+  const emit = () => callback({ ...state });
+  const unsubs: Unsubscribe[] = [];
+  const handleErr = (label: string) => (err: Error) => onError?.(`${label}: ${err.message}`);
+
+  // Branches
+  unsubs.push(
+    onSnapshot(
+      collection(database, 'branches'),
+      (snap) => {
+        state.branches = snap.docs
+          .map((d) => ({ id: d.id, ...d.data() } as Branch))
+          .sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
+        emit();
+      },
+      handleErr('Branches')
+    )
+  );
+
+  // Settings
+  unsubs.push(
+    onSnapshot(
+      doc(database, 'settings', 'coaching'),
+      (snap) => {
+        if (snap.exists()) {
+          state.settings = { ...DEFAULT_COACHING_SETTINGS, ...(snap.data() as Partial<CoachingSettings>) };
+          emit();
+        } else {
+          emit();
+        }
+      },
+      handleErr('Settings')
+    )
+  );
+
+  // Users (client-side sorting avoids requiring composite indexes on Spark plan)
+  const usersQuery = isGlobal
+    ? collection(database, 'users')
+    : isStudent
+      ? query(collection(database, 'users'), where('id', '==', currentUser.id))
+      : query(
+          collection(database, 'users'),
+          where('role', '==', 'student'),
+          where('branchId', '==', currentUser.branchId)
+        );
+
+  unsubs.push(
+    onSnapshot(
+      usersQuery,
+      (snap) => {
+        const loaded = snap.docs.map((d) => ({ id: d.id, ...d.data() } as AppUser));
+        if (!isGlobal && !isStudent && !loaded.some((u) => u.id === currentUser.id)) {
+          loaded.push(currentUser);
+        }
+        state.users = loaded.sort((a, b) => (b.joinedAt || '').localeCompare(a.joinedAt || ''));
+        emit();
+      },
+      handleErr('Users')
+    )
+  );
+
+  // Dues
+  const duesQuery = isGlobal
+    ? collection(database, 'dues')
+    : isStudent
+      ? query(collection(database, 'dues'), where('studentId', '==', currentUser.id))
+      : query(collection(database, 'dues'), where('branchId', '==', currentUser.branchId));
+
+  unsubs.push(
+    onSnapshot(
+      duesQuery,
+      (snap) => {
+        state.dues = snap.docs
+          .map((d) => ({ id: d.id, ...d.data() } as Due))
+          .sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
+        emit();
+      },
+      handleErr('Dues')
+    )
+  );
+
+  // Payments
+  const paymentsQuery = isGlobal
+    ? collection(database, 'payments')
+    : isStudent
+      ? query(collection(database, 'payments'), where('studentId', '==', currentUser.id))
+      : query(collection(database, 'payments'), where('branchId', '==', currentUser.branchId));
+
+  unsubs.push(
+    onSnapshot(
+      paymentsQuery,
+      (snap) => {
+        state.payments = snap.docs
+          .map((d) => ({ id: d.id, ...d.data() } as Payment))
+          .sort((a, b) => (b.collectedAt || '').localeCompare(a.collectedAt || ''));
+        emit();
+      },
+      handleErr('Payments')
+    )
+  );
+
+  // Fee Edit Audit Logs (staff only; teachers restricted to student logs)
+  if (!isStudent) {
+    const editLogsQuery = isGlobal
+      ? collection(database, 'feeEditLogs')
+      : query(
+          collection(database, 'feeEditLogs'),
+          where('branchId', '==', currentUser.branchId)
+        );
+    unsubs.push(
+      onSnapshot(
+        editLogsQuery,
+        (snap) => {
+          state.feeEditLogs = snap.docs
+            .map((d) => ({ id: d.id, ...d.data() } as FeeEditLog))
+            .filter((l) => isGlobal || l.targetType === 'student_due' || l.targetType === 'student_base_fee')
+            .sort((a, b) => (b.editedAt || '').localeCompare(a.editedAt || ''));
+          emit();
+        },
+        handleErr('Fee Edit Logs')
+      )
+    );
+  }
+
+  // Monthly Due Generation Logs (CEO & Head Teacher)
+  if (isGlobal) {
+    unsubs.push(
+      onSnapshot(
+        collection(database, 'dueGenerationLogs'),
+        (snap) => {
+          state.dueGenerationLogs = snap.docs
+            .map((d) => ({ id: d.id, ...d.data() } as DueGenerationLog))
+            .sort((a, b) => (b.executedAt || '').localeCompare(a.executedAt || ''));
+          emit();
+        },
+        handleErr('Auto-Due Logs')
+      )
+    );
+  }
+
+  return () => unsubs.forEach((u) => u());
 }
 
-// ========== AUTHENTICATION ==========
+// ========== AUTHENTICATION (CUSTOM ID + PIN DIRECT VIA FIRESTORE) ==========
 
 export async function loginWithIdAndPin(rawUserId: string, pin: string): Promise<AppUser> {
+  const database = requireDb();
   const userId = normalizeUserId(rawUserId);
   const cleanPin = pin.trim();
 
-  if (!userId || !/^\d{4,8}$/.test(cleanPin)) {
-    throw new Error('Enter a valid ID and a 4 to 8 digit numeric PIN.');
+  if (!userId || !isValidPinFormat(cleanPin)) {
+    throw new Error('Enter a valid Coaching ID and a 4 to 8 digit numeric PIN.');
   }
 
-  if (isFirebaseConfigured && auth && functions) {
-    const loginFn = httpsCallable<{ userId: string; pin: string }, { customToken: string; user: AppUser }>(
-      functions,
-      'loginWithPin'
-    );
-    const result = await loginFn({ userId, pin: cleanPin });
-    await signInWithCustomToken(auth, result.data.customToken);
-    return result.data.user;
+  await ensureAuthSessionIfAvailable();
+
+  const [userSnap, credSnap] = await Promise.all([
+    getDoc(doc(database, 'users', userId)),
+    getDoc(doc(database, 'authCredentials', userId))
+  ]);
+
+  if (!userSnap.exists() || !credSnap.exists()) {
+    throw new Error(`Invalid Coaching ID or PIN.`);
   }
 
-  // Sandbox mode check
-  await new Promise((r) => setTimeout(r, 260));
-  const store = loadSandbox();
-  const user = store.data.users.find((u) => u.id === userId);
-  if (!user) {
-    throw new Error(`No account found with ID "${userId}".`);
-  }
+  const user = { id: userSnap.id, ...userSnap.data() } as AppUser;
   if (user.status !== 'active') {
     throw new Error('This account has been deactivated. Contact the CEO or Head Teacher.');
   }
-  const expectedPin = store.pins[userId];
-  if (expectedPin !== cleanPin) {
+
+  const cred = credSnap.data() as AuthCredentialRecord;
+  if (cred.lockedUntil && Date.parse(cred.lockedUntil) > Date.now()) {
+    throw new Error('Account temporarily locked after failed attempts. Please try again later.');
+  }
+
+  const ok = await verifyPin(cleanPin, cred.pinSalt, cred.pinHash);
+  if (!ok) {
+    const failedAttempts = (cred.failedAttempts ?? 0) + 1;
+    const lockedUntil =
+      failedAttempts >= MAX_FAILED_ATTEMPTS
+        ? new Date(Date.now() + LOCKOUT_MS).toISOString()
+        : null;
+    await updateDoc(doc(database, 'authCredentials', userId), {
+      failedAttempts,
+      lockedUntil,
+      updatedAt: new Date().toISOString()
+    }).catch(() => {});
     throw new Error('Incorrect PIN. Please check your digits and try again.');
   }
-  localStorage.setItem(STORAGE_SESSION_KEY, userId);
-  emitChange();
+
+  if ((cred.failedAttempts ?? 0) > 0 || cred.lockedUntil) {
+    await updateDoc(doc(database, 'authCredentials', userId), {
+      failedAttempts: 0,
+      lockedUntil: null,
+      updatedAt: new Date().toISOString()
+    }).catch(() => {});
+  }
+
+  setStoredSessionUserId(user.id);
   return user;
 }
 
 export async function logoutSession(): Promise<void> {
-  if (isFirebaseConfigured && auth) {
-    await signOut(auth);
-    return;
+  setStoredSessionUserId(null);
+  if (auth && auth.currentUser) {
+    await signOut(auth).catch(() => {});
   }
-  localStorage.removeItem(STORAGE_SESSION_KEY);
-  emitChange();
 }
 
 // ========== BRANCHES (SOFT DELETE) ==========
@@ -372,92 +506,58 @@ export interface BranchInput {
 }
 
 export async function saveBranch(input: BranchInput): Promise<Branch> {
+  const database = requireDb();
   const now = new Date().toISOString();
   const code = input.code.trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
   if (!input.name.trim() || !code) {
     throw new Error('Branch name and code are required.');
   }
 
-  if (isFirebaseConfigured && db) {
-    const branchId = input.id || `BR-${code}`;
-    const ref = doc(db, 'branches', branchId);
-    if (input.id) {
-      await updateDoc(ref, {
-        name: input.name.trim(),
-        code,
-        address: input.address.trim(),
-        phone: input.phone.trim(),
-        monthlyFeeDefault: Number(input.monthlyFeeDefault) || 0,
-        updatedAt: now
-      });
-      return {
-        id: branchId,
-        name: input.name.trim(),
-        code,
-        address: input.address.trim(),
-        phone: input.phone.trim(),
-        monthlyFeeDefault: Number(input.monthlyFeeDefault) || 0,
-        status: 'active',
-        createdAt: now,
-        updatedAt: now
-      };
-    } else {
-      const payload: Branch = {
-        id: branchId,
-        name: input.name.trim(),
-        code,
-        address: input.address.trim(),
-        phone: input.phone.trim(),
-        monthlyFeeDefault: Number(input.monthlyFeeDefault) || 0,
-        status: 'active',
-        createdAt: now,
-        updatedAt: now,
-        closedAt: null,
-        closedReason: null
-      };
-      await setDoc(ref, payload);
-      return payload;
-    }
-  }
+  const fee = Math.max(0, Number(input.monthlyFeeDefault) || 0);
 
-  const store = loadSandbox();
   if (input.id) {
-    const idx = store.data.branches.findIndex((b) => b.id === input.id);
-    if (idx === -1) throw new Error('Branch not found.');
-    const updated: Branch = {
-      ...store.data.branches[idx],
+    await updateDoc(doc(database, 'branches', input.id), {
       name: input.name.trim(),
       code,
       address: input.address.trim(),
       phone: input.phone.trim(),
-      monthlyFeeDefault: Number(input.monthlyFeeDefault) || 0,
+      monthlyFeeDefault: fee,
+      updatedAt: now
+    });
+    return {
+      id: input.id,
+      name: input.name.trim(),
+      code,
+      address: input.address.trim(),
+      phone: input.phone.trim(),
+      monthlyFeeDefault: fee,
+      status: 'active',
+      createdAt: now,
       updatedAt: now
     };
-    store.data.branches[idx] = updated;
-    saveSandbox(store);
-    return updated;
   }
 
-  let newId = `BR-${code}`;
-  if (store.data.branches.some((b) => b.id === newId)) {
-    newId = generateId(`BR-${code}`);
+  let branchId = `BR-${code}`;
+  const existing = await getDoc(doc(database, 'branches', branchId));
+  if (existing.exists()) {
+    branchId = generateId(`BR-${code}`);
   }
-  const branch: Branch = {
-    id: newId,
+
+  const payload: Branch = {
+    id: branchId,
     name: input.name.trim(),
     code,
     address: input.address.trim(),
     phone: input.phone.trim(),
-    monthlyFeeDefault: Number(input.monthlyFeeDefault) || 0,
+    monthlyFeeDefault: fee,
     status: 'active',
     createdAt: now,
     updatedAt: now,
     closedAt: null,
     closedReason: null
   };
-  store.data.branches.unshift(branch);
-  saveSandbox(store);
-  return branch;
+  await setDoc(doc(database, 'branches', branchId), cleanFirestorePayload(payload));
+  return payload;
 }
 
 export async function toggleBranchStatus(
@@ -465,22 +565,24 @@ export async function toggleBranchStatus(
   nextStatus: 'active' | 'closed',
   reason?: string
 ): Promise<void> {
+  const database = requireDb();
   const now = new Date().toISOString();
   const patch =
     nextStatus === 'closed'
-      ? { status: 'closed' as const, closedAt: now, closedReason: reason?.trim() || 'Closed by administration', updatedAt: now }
-      : { status: 'active' as const, closedAt: null, closedReason: null, updatedAt: now };
+      ? {
+          status: 'closed' as const,
+          closedAt: now,
+          closedReason: reason?.trim() || 'Closed by administration',
+          updatedAt: now
+        }
+      : {
+          status: 'active' as const,
+          closedAt: null,
+          closedReason: null,
+          updatedAt: now
+        };
 
-  if (isFirebaseConfigured && db) {
-    await updateDoc(doc(db, 'branches', branchId), patch);
-    return;
-  }
-
-  const store = loadSandbox();
-  const idx = store.data.branches.findIndex((b) => b.id === branchId);
-  if (idx === -1) throw new Error('Branch not found.');
-  store.data.branches[idx] = { ...store.data.branches[idx], ...patch };
-  saveSandbox(store);
+  await updateDoc(doc(database, 'branches', branchId), patch);
 }
 
 // ========== USERS (UNLIMITED TEACHERS / STUDENTS / STAFF) ==========
@@ -503,33 +605,28 @@ export interface CreateUserInput {
 }
 
 export async function createUserAccount(input: CreateUserInput): Promise<AppUser> {
+  const database = requireDb();
   const userId = normalizeUserId(input.id);
   const cleanPin = input.pin.trim();
   if (!userId || !input.name.trim()) {
     throw new Error('User ID and full name are required.');
   }
-  if (!/^\d{4,8}$/.test(cleanPin)) {
+  if (!isValidPinFormat(cleanPin)) {
     throw new Error('PIN must be 4 to 8 numeric digits.');
   }
   if ((input.role === 'teacher' || input.role === 'student') && !input.branchId) {
     throw new Error('Teachers and students must be assigned to a branch.');
   }
 
-  if (isFirebaseConfigured && functions) {
-    const createFn = httpsCallable<CreateUserInput, { user: AppUser }>(functions, 'createUserAccount');
-    const res = await createFn({
-      ...input,
-      id: userId,
-      pin: cleanPin
-    });
-    return res.data.user;
-  }
-
-  const store = loadSandbox();
-  if (store.data.users.some((u) => u.id === userId)) {
+  const userRef = doc(database, 'users', userId);
+  const existing = await getDoc(userRef);
+  if (existing.exists()) {
     throw new Error(`User ID "${userId}" is already registered.`);
   }
+
   const now = new Date().toISOString();
+  const { hash, salt, algorithm } = await hashPin(cleanPin);
+
   const user: AppUser = {
     id: userId,
     name: input.name.trim(),
@@ -547,55 +644,83 @@ export async function createUserAccount(input: CreateUserInput): Promise<AppUser
         : null,
     teacherMonthlyFee:
       input.role === 'teacher' || input.role === 'head_teacher'
-        ? Number(input.teacherMonthlyFee ?? 0)
+        ? Math.max(0, Number(input.teacherMonthlyFee ?? 0))
         : null,
     teacherFeeNote: input.teacherFeeNote?.trim() || undefined,
-    canEditFee: input.role === 'ceo' ? true : input.role === 'student' ? false : Boolean(input.canEditFee),
+    canEditFee:
+      input.role === 'ceo' ? true : input.role === 'student' ? false : Boolean(input.canEditFee),
     joinedAt: now.slice(0, 10),
     updatedAt: now
   };
-  store.data.users.unshift(user);
-  store.pins[userId] = cleanPin;
-  saveSandbox(store);
+
+  const cred: AuthCredentialRecord = {
+    pinHash: hash,
+    pinSalt: salt,
+    algorithm,
+    failedAttempts: 0,
+    lockedUntil: null,
+    updatedAt: now
+  };
+
+  const batch = writeBatch(database);
+  batch.set(userRef, cleanFirestorePayload(user));
+  batch.set(doc(database, 'authCredentials', userId), cred);
+  await batch.commit();
+
   return user;
 }
 
 export async function updateUserProfile(
   userId: string,
-  updates: Partial<Pick<AppUser, 'name' | 'phone' | 'branchId' | 'status' | 'batch' | 'guardianName' | 'guardianPhone' | 'subjects' | 'canEditFee' | 'customMonthlyFee' | 'teacherMonthlyFee' | 'teacherFeeNote'>>
+  updates: Partial<
+    Pick<
+      AppUser,
+      | 'name'
+      | 'phone'
+      | 'branchId'
+      | 'status'
+      | 'batch'
+      | 'guardianName'
+      | 'guardianPhone'
+      | 'subjects'
+      | 'canEditFee'
+      | 'customMonthlyFee'
+      | 'teacherMonthlyFee'
+      | 'teacherFeeNote'
+    >
+  >
 ): Promise<void> {
+  const database = requireDb();
   const now = new Date().toISOString();
-  if (isFirebaseConfigured && functions) {
-    const fn = httpsCallable(functions, 'updateUserAccount');
-    await fn({ userId, updates });
-    return;
-  }
-
-  const store = loadSandbox();
-  const idx = store.data.users.findIndex((u) => u.id === userId);
-  if (idx === -1) throw new Error('User not found.');
-  store.data.users[idx] = {
-    ...store.data.users[idx],
-    ...updates,
-    updatedAt: now
-  };
-  saveSandbox(store);
+  await updateDoc(
+    doc(database, 'users', userId),
+    cleanFirestorePayload({ ...updates, updatedAt: now })
+  );
 }
 
 export async function resetUserPin(userId: string, newPin: string): Promise<void> {
+  const database = requireDb();
   const cleanPin = newPin.trim();
-  if (!/^\d{4,8}$/.test(cleanPin)) {
+  if (!isValidPinFormat(cleanPin)) {
     throw new Error('New PIN must be 4 to 8 numeric digits.');
   }
-  if (isFirebaseConfigured && functions) {
-    const fn = httpsCallable(functions, 'updateUserPin');
-    await fn({ userId, newPin: cleanPin });
-    return;
+
+  const userSnap = await getDoc(doc(database, 'users', userId));
+  if (!userSnap.exists()) {
+    throw new Error('User not found.');
   }
-  const store = loadSandbox();
-  if (!store.data.users.some((u) => u.id === userId)) throw new Error('User not found.');
-  store.pins[userId] = cleanPin;
-  saveSandbox(store);
+
+  const { hash, salt, algorithm } = await hashPin(cleanPin);
+  const cred: AuthCredentialRecord = {
+    pinHash: hash,
+    pinSalt: salt,
+    algorithm,
+    failedAttempts: 0,
+    lockedUntil: null,
+    updatedAt: new Date().toISOString()
+  };
+
+  await setDoc(doc(database, 'authCredentials', userId), cred);
 }
 
 // ========== FEES, MANUAL DUES, EDIT FEE & PAYMENTS ==========
@@ -610,7 +735,12 @@ export interface ManualDueInput {
   notes?: string;
 }
 
-export async function addManualDue(input: ManualDueInput, actor: AppUser, data: AppDataSnapshot): Promise<Due> {
+export async function addManualDue(
+  input: ManualDueInput,
+  actor: AppUser,
+  data: AppDataSnapshot
+): Promise<Due> {
+  const database = requireDb();
   const amount = Number(input.amount);
   if (!input.title.trim() || !Number.isFinite(amount) || amount <= 0) {
     throw new Error('Enter a valid due title and positive amount.');
@@ -641,14 +771,7 @@ export async function addManualDue(input: ManualDueInput, actor: AppUser, data: 
     updatedAt: now
   };
 
-  if (isFirebaseConfigured && db) {
-    await setDoc(doc(db, 'dues', due.id), due);
-    return due;
-  }
-
-  const store = loadSandbox();
-  store.data.dues.unshift(due);
-  saveSandbox(store);
+  await setDoc(doc(database, 'dues', due.id), cleanFirestorePayload(due));
   return due;
 }
 
@@ -658,6 +781,7 @@ export async function editStudentDueFee(
   reason: string,
   actor: AppUser
 ): Promise<void> {
+  const database = requireDb();
   if (!actor.canEditFee && actor.role !== 'ceo') {
     throw new Error('You do not have the "Edit Fee" permission.');
   }
@@ -688,27 +812,8 @@ export async function editStudentDueFee(
     editedAt: now
   };
 
-  if (isFirebaseConfigured && db) {
-    const batch = writeBatch(db);
-    batch.update(doc(db, 'dues', due.id), {
-      amount: amt,
-      status: nextStatus,
-      lastEditedBy: actor.id,
-      lastEditedByName: actor.name,
-      lastEditReason: reason.trim(),
-      lastEditLogId: log.id,
-      updatedAt: now
-    });
-    batch.set(doc(db, 'feeEditLogs', log.id), log);
-    await batch.commit();
-    return;
-  }
-
-  const store = loadSandbox();
-  const idx = store.data.dues.findIndex((d) => d.id === due.id);
-  if (idx === -1) throw new Error('Due record not found.');
-  store.data.dues[idx] = {
-    ...store.data.dues[idx],
+  const batch = writeBatch(database);
+  batch.update(doc(database, 'dues', due.id), {
     amount: amt,
     status: nextStatus,
     lastEditedBy: actor.id,
@@ -716,9 +821,9 @@ export async function editStudentDueFee(
     lastEditReason: reason.trim(),
     lastEditLogId: log.id,
     updatedAt: now
-  };
-  store.data.feeEditLogs.unshift(log);
-  saveSandbox(store);
+  });
+  batch.set(doc(database, 'feeEditLogs', log.id), cleanFirestorePayload(log));
+  await batch.commit();
 }
 
 export async function editUserRecurringFee(
@@ -728,6 +833,7 @@ export async function editUserRecurringFee(
   actor: AppUser,
   branchDefault = 0
 ): Promise<void> {
+  const database = requireDb();
   if (!actor.canEditFee && actor.role !== 'ceo') {
     throw new Error('You do not have the "Edit Fee" permission.');
   }
@@ -739,6 +845,9 @@ export async function editUserRecurringFee(
     ? (target.teacherMonthlyFee ?? 0)
     : (target.customMonthlyFee ?? branchDefault);
   const cleanAmount = newAmount === null ? null : Math.max(0, Number(newAmount));
+  if (cleanAmount !== null && !Number.isFinite(cleanAmount)) {
+    throw new Error('Enter a valid amount.');
+  }
 
   const log: FeeEditLog = {
     id: generateId('EDIT'),
@@ -757,35 +866,21 @@ export async function editUserRecurringFee(
     editedAt: now
   };
 
-  if (isFirebaseConfigured && db && functions) {
-    const fn = httpsCallable(functions, 'editUserFee');
-    await fn({
-      targetUserId: target.id,
-      newAmount: cleanAmount,
-      reason: reason.trim()
-    });
-    return;
-  }
-
-  const store = loadSandbox();
-  const idx = store.data.users.findIndex((u) => u.id === target.id);
-  if (idx === -1) throw new Error('User not found.');
+  const batch = writeBatch(database);
   if (isTeacher) {
-    store.data.users[idx] = {
-      ...store.data.users[idx],
+    batch.update(doc(database, 'users', target.id), {
       teacherMonthlyFee: cleanAmount ?? 0,
       teacherFeeNote: reason.trim(),
       updatedAt: now
-    };
+    });
   } else {
-    store.data.users[idx] = {
-      ...store.data.users[idx],
+    batch.update(doc(database, 'users', target.id), {
       customMonthlyFee: cleanAmount,
       updatedAt: now
-    };
+    });
   }
-  store.data.feeEditLogs.unshift(log);
-  saveSandbox(store);
+  batch.set(doc(database, 'feeEditLogs', log.id), cleanFirestorePayload(log));
+  await batch.commit();
 }
 
 export async function recordPayment(
@@ -796,6 +891,7 @@ export async function recordPayment(
   reference?: string,
   notes?: string
 ): Promise<Payment> {
+  const database = requireDb();
   const payAmt = Number(amount);
   const remaining = Math.max(0, due.amount - due.paidAmount);
   if (!Number.isFinite(payAmt) || payAmt <= 0) {
@@ -826,89 +922,89 @@ export async function recordPayment(
     notes: notes?.trim() || undefined
   };
 
-  if (isFirebaseConfigured && db) {
-    const batch = writeBatch(db);
-    batch.set(doc(db, 'payments', payment.id), payment);
-    batch.update(doc(db, 'dues', due.id), {
-      paidAmount: newPaid,
-      status: nextStatus,
-      lastPaymentId: payment.id,
-      updatedAt: now
-    });
-    await batch.commit();
-    return payment;
-  }
-
-  const store = loadSandbox();
-  const idx = store.data.dues.findIndex((d) => d.id === due.id);
-  if (idx === -1) throw new Error('Due record not found.');
-  store.data.dues[idx] = {
-    ...store.data.dues[idx],
+  const batch = writeBatch(database);
+  batch.set(doc(database, 'payments', payment.id), cleanFirestorePayload(payment));
+  batch.update(doc(database, 'dues', due.id), {
     paidAmount: newPaid,
     status: nextStatus,
     lastPaymentId: payment.id,
     updatedAt: now
-  };
-  store.data.payments.unshift(payment);
-  saveSandbox(store);
+  });
+  await batch.commit();
   return payment;
 }
 
-// ========== AUTOMATIC MONTHLY DUE GENERATION ==========
+// ========== MANUAL MONTHLY DUE GENERATION (DIRECT TO FIRESTORE — SPARK PLAN) ==========
 
 export async function runMonthlyDueGeneration(
   monthKey: string,
   actor: AppUser
 ): Promise<DueGenerationLog> {
+  const database = requireDb();
   if (!/^\d{4}-\d{2}$/.test(monthKey)) {
     throw new Error('Select a valid month (YYYY-MM).');
   }
-
-  if (isFirebaseConfigured && functions) {
-    const fn = httpsCallable<{ month: string }, DueGenerationLog>(
-      functions,
-      'triggerMonthlyDueGeneration'
-    );
-    const res = await fn({ month: monthKey });
-    return res.data;
+  if (actor.role !== 'ceo' && actor.role !== 'head_teacher') {
+    throw new Error('Only CEO or Head Teacher can generate monthly dues.');
   }
 
-  // Sandbox mirror of the exact Cloud Function idempotent algorithm
-  const store = loadSandbox();
   const now = new Date().toISOString();
-  const activeBranchMap = new Map<string, Branch>();
-  for (const br of store.data.branches) {
-    if (br.status === 'active') activeBranchMap.set(br.id, br);
-  }
-  const existingDueIds = new Set(store.data.dues.map((d) => d.id));
-  const dueDay = String(Math.min(28, Math.max(1, store.data.settings.dueDayOfMonth || 10))).padStart(2, '0');
+  const [branchesSnap, studentsSnap, settingsSnap, existingDuesSnap] = await Promise.all([
+    getDocs(query(collection(database, 'branches'), where('status', '==', 'active'))),
+    getDocs(query(collection(database, 'users'), where('role', '==', 'student'))),
+    getDoc(doc(database, 'settings', 'coaching')),
+    getDocs(query(collection(database, 'dues'), where('month', '==', monthKey)))
+  ]);
+
+  const activeBranches = new Map<string, Branch>();
+  branchesSnap.forEach((docSnap) => {
+    activeBranches.set(docSnap.id, { id: docSnap.id, ...docSnap.data() } as Branch);
+  });
+
+  const existingIds = new Set(existingDuesSnap.docs.map((d) => d.id));
+  const settingsData = settingsSnap.exists()
+    ? (settingsSnap.data() as Partial<CoachingSettings>)
+    : {};
+  const globalDefault = Number(
+    settingsData.globalMonthlyFeeDefault ?? DEFAULT_COACHING_SETTINGS.globalMonthlyFeeDefault
+  );
+  const dueDay = String(
+    Math.min(28, Math.max(1, Number(settingsData.dueDayOfMonth ?? DEFAULT_COACHING_SETTINGS.dueDayOfMonth)))
+  ).padStart(2, '0');
 
   let generatedCount = 0;
   let skippedExistingCount = 0;
   let skippedClosedBranchCount = 0;
   let totalAmountGenerated = 0;
 
-  for (const user of store.data.users) {
-    if (user.role !== 'student' || user.status !== 'active') continue;
-    if (!user.branchId || !activeBranchMap.has(user.branchId)) {
+  let batch = writeBatch(database);
+  let opsInBatch = 0;
+
+  for (const stuSnap of studentsSnap.docs) {
+    const s = { id: stuSnap.id, ...stuSnap.data() } as AppUser;
+    if (s.status !== 'active') continue;
+
+    const branch = s.branchId ? activeBranches.get(s.branchId) : undefined;
+    if (!branch) {
       skippedClosedBranchCount++;
       continue;
     }
-    const dueId = `monthly_${user.id}_${monthKey}`;
-    if (existingDueIds.has(dueId)) {
+
+    const dueId = `monthly_${s.id}_${monthKey}`;
+    if (existingIds.has(dueId)) {
       skippedExistingCount++;
       continue;
     }
-    const branch = activeBranchMap.get(user.branchId)!;
+
     const feeAmount =
-      user.customMonthlyFee != null && user.customMonthlyFee > 0
-        ? user.customMonthlyFee
-        : branch.monthlyFeeDefault || store.data.settings.globalMonthlyFeeDefault;
+      s.customMonthlyFee != null && Number(s.customMonthlyFee) > 0
+        ? Number(s.customMonthlyFee)
+        : branch.monthlyFeeDefault || globalDefault;
 
     const newDue: Due = {
       id: dueId,
-      studentId: user.id,
-      studentName: user.name,
+      studentId: s.id,
+      studentName: s.name,
       branchId: branch.id,
       branchName: branch.name,
       title: `Monthly Tuition — ${monthKey}`,
@@ -918,17 +1014,29 @@ export async function runMonthlyDueGeneration(
       originalAmount: feeAmount,
       amount: feeAmount,
       paidAmount: 0,
-      status: 'unpaid',
+      status: feeAmount === 0 ? 'waived' : 'unpaid',
       dueDate: `${monthKey}-${dueDay}`,
-      createdBy: 'SYSTEM_SCHEDULER',
-      createdByName: `Auto Scheduler (${actor.name})`,
+      createdBy: actor.id,
+      createdByName: actor.name,
       createdAt: now,
       updatedAt: now
     };
-    store.data.dues.unshift(newDue);
-    existingDueIds.add(dueId);
+
+    batch.set(doc(database, 'dues', dueId), cleanFirestorePayload(newDue));
+    existingIds.add(dueId);
     generatedCount++;
     totalAmountGenerated += feeAmount;
+    opsInBatch++;
+
+    if (opsInBatch >= BATCH_CHUNK_SIZE) {
+      await batch.commit();
+      batch = writeBatch(database);
+      opsInBatch = 0;
+    }
+  }
+
+  if (opsInBatch > 0) {
+    await batch.commit();
   }
 
   const log: DueGenerationLog = {
@@ -942,24 +1050,18 @@ export async function runMonthlyDueGeneration(
     triggeredBy: `${actor.name} (${actor.id})`,
     executedAt: now
   };
-  store.data.dueGenerationLogs.unshift(log);
-  saveSandbox(store);
+  await setDoc(doc(database, 'dueGenerationLogs', log.id), cleanFirestorePayload(log));
   return log;
 }
 
 // ========== GLOBAL SETTINGS ==========
 
 export async function updateSettings(patch: Partial<CoachingSettings>): Promise<void> {
+  const database = requireDb();
   const now = new Date().toISOString();
-  if (isFirebaseConfigured && db) {
-    await setDoc(doc(db, 'settings', 'coaching'), { ...patch, updatedAt: now }, { merge: true });
-    return;
-  }
-  const store = loadSandbox();
-  store.data.settings = {
-    ...store.data.settings,
-    ...patch,
-    updatedAt: now
-  };
-  saveSandbox(store);
+  await setDoc(
+    doc(database, 'settings', 'coaching'),
+    cleanFirestorePayload({ ...patch, updatedAt: now }),
+    { merge: true }
+  );
 }

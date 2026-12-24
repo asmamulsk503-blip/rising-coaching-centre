@@ -75,53 +75,6 @@
     gap: 0.5rem;
   }
 
-  .sandbox-accounts {
-    margin-top: 1.25rem;
-    padding-top: 1rem;
-    border-top: 1px solid var(--divider);
-  }
-
-  .sandbox-grid {
-    display: grid;
-    grid-template-columns: 1fr 1fr;
-    gap: 0.45rem;
-    margin-top: 0.6rem;
-  }
-
-  .demo-account-btn {
-    display: flex;
-    flex-direction: column;
-    align-items: flex-start;
-    gap: 0.15rem;
-    padding: 0.55rem 0.7rem;
-    border-radius: var(--radius-md);
-    border: 1px solid var(--glass-border-outer);
-    background: var(--glass-bg-subtle);
-    text-align: start;
-    transition: border-color 150ms ease, background-color 150ms ease, scale 120ms ease;
-  }
-
-  .demo-account-btn:hover {
-    border-color: var(--accent);
-    background: var(--accent-soft);
-  }
-
-  .demo-account-btn:active {
-    scale: 0.97;
-  }
-
-  .demo-account-role {
-    font-size: 0.78rem;
-    font-weight: 700;
-    color: var(--text-primary);
-  }
-
-  .demo-account-id {
-    font-size: 0.7rem;
-    color: var(--text-muted);
-    font-variant-numeric: tabular-nums;
-  }
-
   /* ========== MAIN APP SHELL ========== */
   .app-shell {
     min-height: 100dvh;

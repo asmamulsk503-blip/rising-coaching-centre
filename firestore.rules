@@ -1,24 +1,53 @@
 rules_version = '2';
 
 // ===============================================================
-// Assumed Data Model — Rising Coaching Centre
+// Rising Coaching Centre — Firestore Security Rules (SPARK PLAN)
 // ===============================================================
 //
-// Authentication uses Firebase Auth Custom Tokens minted by the
-// `loginWithPin` Cloud Function with trusted custom claims:
-//   - request.auth.uid: Coaching ID (matches users/{userId})
-//   - request.auth.token.role: 'ceo' | 'head_teacher' | 'teacher' | 'student'
-//   - request.auth.token.branchId: string (teacher/student) | null (ceo/head_teacher)
-//   - request.auth.token.canEditFee: bool
+// IMPORTANT ARCHITECTURE & SECURITY NOTICE (Firebase Spark Free Plan):
+//   This application currently runs on the Firebase Spark (Free) plan with
+//   NO Cloud Functions, NO Blaze billing, and NO custom token claims
+//   (`request.auth.token.role` / `branchId` / `canEditFee`).
+//   Login verifies Coaching ID + PIN client-side against salted PBKDF2-SHA256
+//   hashes stored in `authCredentials/{userId}`, and optionally calls
+//   `signInAnonymously(auth)` (Anonymous Auth is optional on fresh setups, so
+//   these rules intentionally do NOT require `request.auth != null`).
 //
-// All client writes additionally verify the live `users/{request.auth.uid}`
-// document via `isActiveAccount()` (status == 'active', matching role, and
-// live branchId/canEditFee checks where applicable) to close token-refresh
-// lag windows immediately upon deactivation, transfer, or permission revoke.
+//   LIMITATIONS ON SPARK PLAN (READ BEFORE BROAD PRODUCTION USE):
+//     - These rules CANNOT cryptographically verify which Coaching ID
+//       (`RCC-...`) is logged in, so they CANNOT enforce per-role or
+//       per-branch read/write authorization or hide `authCredentials` / PII
+//       from other clients.
+//     - Instead, security relies on strict schema validation, allowed/required
+//       keys, CEL type checks, enum checks, string/list/number bounds,
+//       soft-delete invariants, immutable fields, immutable financial & audit
+//       ledgers, atomic `getAfter()` 1-to-1 batch bindings, and the
+//       `RCC-CEO-001` bootstrap guard.
 //
-// Collection: authCredentials/{userId}
-//   Server-only PIN hashes (scrypt) and lockout counters.
-//   NO client read or write access allowed.
+//   HARDENING PATHS:
+//     1. Quick Spark hardening: Enable Anonymous Sign-In in Firebase Console
+//        (Authentication -> Sign-in method -> Anonymous), add
+//        `function isSignedIn() { return request.auth != null; }`, and require
+//        `isSignedIn()` on every `allow read`, `allow create`, and `allow update`.
+//     2. Full cryptographic RBAC (recommended for production): Upgrade to the
+//        Firebase Blaze plan and deploy the Cloud Functions in `functions/`
+//        (`loginWithPin`, admin user/PIN management, scheduled monthly due runs)
+//        to mint custom JWT claims (`role`, `branchId`, `canEditFee`), lock
+//        `authCredentials/{userId}` to server-only (`allow read, write: if false`),
+//        and restore per-role / per-branch rule checks.
+//
+//   NOTE ON `runMonthlyDueGeneration` BATCH SIZE:
+//     Firestore limits batched writes to 20 total document access calls
+//     (`exists`/`get`/`getAfter`) per batch. Because `dues` create validates
+//     the referenced active branch and student via `get()`, generating monthly
+//     dues for more than ~18 active students in a single batch (`BATCH_CHUNK_SIZE`
+//     = 400 in `src/lib/dataService.ts`) will exceed that Firestore limit.
+//     If you have >18 active students, lower `BATCH_CHUNK_SIZE` to <= 8 in
+//     `src/lib/dataService.ts` (or rely on the Blaze Cloud Function).
+//
+// ===============================================================
+// Assumed Data Model
+// ===============================================================
 //
 // Collection: branches/{branchId}
 //   Soft-deletable branch records (status: 'active' | 'closed'; no hard delete).
@@ -28,99 +57,129 @@ rules_version = '2';
 //     - code: string (required, 1..20, ^[A-Z0-9]+$)
 //     - address: string (required, 0..300)
 //     - phone: string (required, 0..30)
-//     - monthlyFeeDefault: number (required, 0..1000000; update requires canEditFee)
+//     - monthlyFeeDefault: number (required, 0..1000000)
 //     - status: 'active' | 'closed' (required)
 //     - createdAt: ISO string (required, immutable, 10..40)
 //     - updatedAt: ISO string (required, 10..40)
 //     - closedAt: ISO string | null (optional, null when active, ISO when closed)
-//     - closedReason: string | null (optional, 0..500, null when active, non-blank when closed)
+//     - closedReason: string | null (optional, 1..500 non-blank when closed, null when active)
 //
 // Collection: users/{userId}
-//   User profiles (CEO, Head Teacher, Teachers, Students).
-//   All client writes DENIED (managed strictly via Admin SDK Cloud Functions).
-//   Read: ceo/head_teacher all; teacher ONLY students in matching branchId
-//         plus own profile; student self only.
-//   Fields: id, name, role, status, branchId, phone, guardianName, guardianPhone,
-//           batch, subjects, customMonthlyFee, teacherMonthlyFee, teacherFeeNote,
-//           canEditFee, joinedAt, updatedAt.
+//   User profiles (CEO, Head Teacher, Teachers, Students; no hard delete).
+//   `id`, `role`, and `joinedAt` are immutable on update.
+//   Bootstrap guard: `RCC-CEO-001` must be created/kept active with role 'ceo'
+//   and canEditFee == true.
+//   Fields:
+//     - id: string (required, immutable, == userId, 1..64, non-blank)
+//     - name: string (required, 1..120, non-blank)
+//     - role: 'ceo' | 'head_teacher' | 'teacher' | 'student' (required, immutable)
+//     - status: 'active' | 'inactive' (required)
+//     - branchId: string (1..64, non-blank) for teacher/student | null for ceo/head_teacher
+//     - phone: string (required, 0..30)
+//     - guardianName: string (optional, 0..120)
+//     - guardianPhone: string (optional, 0..30)
+//     - batch: string (optional, 0..120)
+//     - subjects: list<string> (optional, max 30 entries)
+//     - customMonthlyFee: number | null (optional, 0..1000000)
+//     - teacherMonthlyFee: number | null (optional, 0..10000000)
+//     - teacherFeeNote: string (optional, 0..500)
+//     - canEditFee: bool (required)
+//     - joinedAt: date string YYYY-MM-DD (required, immutable)
+//     - updatedAt: ISO string (required, 10..40)
+//
+// Collection: authCredentials/{userId}
+//   Client-verified salted PBKDF2-SHA256 PIN hashes and lockout counters.
+//   No hard delete.
+//   Fields:
+//     - pinHash: string (required, 64-char lowercase hex)
+//     - pinSalt: string (required, 32-char lowercase hex)
+//     - algorithm: 'pbkdf2-sha256' (required)
+//     - failedAttempts: int (required, 0..100)
+//     - lockedUntil: ISO string | null (optional, 10..40 if string)
+//     - updatedAt: ISO string (required, 10..40)
 //
 // Collection: dues/{dueId}
-//   Monthly auto-generated dues (Admin SDK only; IDs match ^monthly_.*)
-//   and manual staff dues (IDs must NOT match ^monthly_.*).
-//   No client deletes.
+//   Manual dues (ID must NOT match ^monthly_.*) and auto-generated monthly dues
+//   (ID matches ^monthly_${studentId}_${month}$). No hard delete.
 //   Fields:
-//     - id: string (required, immutable, == dueId, 1..64)
+//     - id: string (required, immutable, == dueId, 1..80)
 //     - studentId: string (required, immutable, 1..64)
-//     - studentName: string (required, immutable, 1..120, matches users/{studentId}.name)
-//     - branchId: string (required, immutable, 1..64, matches active branch)
-//     - branchName: string (required, immutable, 1..120, matches branches/{branchId}.name)
+//     - studentName: string (required, immutable, 1..120, matches users/{studentId}.name on create)
+//     - branchId: string (required, immutable, 1..64, matches active branch on create)
+//     - branchName: string (required, immutable, 1..120, matches branches/{branchId}.name on create)
 //     - title: string (required, immutable, 1..160, non-blank)
 //     - category: 'tuition' | 'exam_fee' | 'late_fine' | 'study_material' | 'admission' | 'special_charge' (immutable)
-//     - type: 'auto_monthly' | 'manual' (immutable; client create restricted to 'manual')
-//     - month: string (required, immutable, YYYY-MM)
-//     - originalAmount: number (required, immutable, 0..10000000; > 0 on manual create)
-//     - amount: number (required, 0..10000000; == originalAmount on manual create; >= paidAmount on edit)
-//     - paidAmount: number (required, 0..10000000; == 0 on manual create)
-//     - status: 'unpaid' | 'partial' | 'paid' | 'waived' (required; 'unpaid' on manual create)
-//     - dueDate: string (required, immutable, YYYY-MM-DD)
+//     - type: 'auto_monthly' | 'manual' (immutable)
+//     - month: string YYYY-MM (required, immutable)
+//     - originalAmount: number (required, immutable, 0..10000000)
+//     - amount: number (required, 0..10000000; == originalAmount on create; >= paidAmount on edit)
+//     - paidAmount: number (required, 0..10000000; == 0 on create)
+//     - status: 'unpaid' | 'partial' | 'paid' | 'waived' (required)
+//     - dueDate: string YYYY-MM-DD (required, immutable)
 //     - notes: string (optional, immutable, 0..1000)
-//     - createdBy: string (required, immutable, 1..64; == auth.uid on manual create)
-//     - createdByName: string (required, immutable, 1..120, matches actor's live name)
+//     - createdBy: string (required, immutable, 1..64, non-blank)
+//     - createdByName: string (required, immutable, 1..120, non-blank)
 //     - createdAt: ISO string (required, immutable, 10..40)
 //     - updatedAt: ISO string (required, 10..40)
-//     - lastEditedBy: string (optional, set on Edit Fee, 1..64)
-//     - lastEditedByName: string (optional, set on Edit Fee, 1..120, matches actor's live name)
-//     - lastEditReason: string (optional, set on Edit Fee, 1..500, non-blank)
-//     - lastPaymentId: string (optional, set on Payment update, 1..64; strict 1:1 batch binding)
-//     - lastEditLogId: string (optional, set on Edit Fee update, 1..64; strict 1:1 batch binding)
+//     - lastEditedBy: string (optional, 1..64, non-blank)
+//     - lastEditedByName: string (optional, 1..120, non-blank)
+//     - lastEditReason: string (optional, 1..500, non-blank)
+//     - lastPaymentId: string (optional, 1..64; 1-to-1 batch binding with payments)
+//     - lastEditLogId: string (optional, 1..64; 1-to-1 batch binding with feeEditLogs)
 //
 // Collection: payments/{paymentId}
-//   Immutable payment receipt ledger (no client update/delete).
+//   Immutable payment receipt ledger (no update/delete).
 //   1-to-1 atomically bound with `dues/{dueId}` via `lastPaymentId`.
 //   Fields:
 //     - id: string (required, == paymentId, 1..64)
 //     - receiptNo: string (required, 1..40, ^RCC-REC-\d{6}-\d{4,}$)
-//     - dueId: string (required, 1..64)
+//     - dueId: string (required, 1..80)
 //     - dueTitle: string (required, 1..160, matches due.title)
 //     - studentId: string (required, 1..64, matches due.studentId)
 //     - studentName: string (required, 1..120, matches due.studentName)
 //     - branchId: string (required, 1..64, matches due.branchId)
 //     - branchName: string (required, 1..120, matches due.branchName)
-//     - amount: number (required, 0.01..10000000)
+//     - amount: number (required, > 0 and <= 10000000)
 //     - method: 'cash' | 'upi' | 'bank_transfer' | 'card' (required)
 //     - reference: string (optional, 0..120)
-//     - collectedBy: string (required, == auth.uid, 1..64)
-//     - collectedByName: string (required, 1..120, matches actor's live name)
+//     - collectedBy: string (required, 1..64, non-blank)
+//     - collectedByName: string (required, 1..120, non-blank)
 //     - collectedAt: ISO string (required, 10..40)
 //     - notes: string (optional, 0..1000)
 //
 // Collection: feeEditLogs/{logId}
-//   Immutable audit trail for Edit Fee actions (no client update/delete).
-//   Read: ceo/head_teacher all; teacher ONLY student_due/student_base_fee in
-//         matching branchId (no teacher_fee exposure); students DENIED.
-//   Client create restricted to targetType == 'student_due' atomically bound
-//   1-to-1 with `dues/{dueId}` via `lastEditLogId`.
+//   Immutable audit trail for Edit Fee actions (no update/delete).
+//   For targetType == 'student_due', atomically bound 1-to-1 with `dues/{targetId}`
+//   via `lastEditLogId`.
 //   Fields:
 //     - id: string (required, == logId, 1..64)
 //     - targetType: 'student_due' | 'student_base_fee' | 'teacher_fee'
-//     - targetId: string (required, 1..64)
-//     - targetName: string (required, 1..300, matches due.studentName + ' — ' + due.title)
-//     - branchId: string | null (string matching due branchId on client create)
+//     - targetId: string (required, 1..80)
+//     - targetName: string (required, 1..300, non-blank)
+//     - branchId: string | null (string 1..64 for student_due; nullable for head_teacher)
 //     - oldAmount: number (required, 0..10000000)
 //     - newAmount: number (required, 0..10000000)
 //     - reason: string (required, 1..500, non-blank)
-//     - editedBy: string (required, == auth.uid, 1..64)
-//     - editedByName: string (required, 1..120, matches actor's live name)
-//     - editedByRole: 'ceo' | 'head_teacher' | 'teacher' | 'student' (== token.role)
+//     - editedBy: string (required, 1..64, non-blank)
+//     - editedByName: string (required, 1..120, non-blank)
+//     - editedByRole: 'ceo' | 'head_teacher' | 'teacher' | 'student' (required)
 //     - editedAt: ISO string (required, 10..40)
 //
 // Collection: dueGenerationLogs/{runId}
-//   Admin SDK scheduled/manual auto-due batch run logs.
-//   Read: ceo/head_teacher only. NO client writes.
+//   Immutable monthly due generation run logs (no update/delete).
+//   Fields:
+//     - id: string (required, == runId, 1..64)
+//     - month: string YYYY-MM (required)
+//     - triggerType: 'scheduled' | 'manual' (required)
+//     - generatedCount: int (required, >= 0, <= 1000000)
+//     - skippedExistingCount: int (required, >= 0, <= 1000000)
+//     - skippedClosedBranchCount: int (required, >= 0, <= 1000000)
+//     - totalAmountGenerated: number (required, 0..1000000000)
+//     - triggeredBy: string (required, 1..200, non-blank)
+//     - executedAt: ISO string (required, 10..40)
 //
 // Collection: settings/coaching
-//   Global coaching centre configuration document.
-//   Read: all authenticated users. Create/Update: ceo only. No delete.
+//   Global coaching centre configuration document (no delete).
 //   Fields:
 //     - centreName: string (required, 1..120, non-blank)
 //     - tagline: string (optional, 0..200)
@@ -131,95 +190,14 @@ rules_version = '2';
 //     - contactPhone: string (optional, 0..30)
 //     - updatedAt: ISO string (required, 10..40)
 //
-// Note: Date/time fields are currently stored as ISO 8601 strings by the
-// application client. Regex checks validate format only (not calendar logic).
-// Migrating to Firestore `timestamp` / `serverTimestamp()` is recommended
-// for strict server-time enforcement in production.
+// Note: Date/time fields are stored as ISO 8601 strings by the client. Regex
+// checks validate format only (not calendar logic such as Feb 31). Migrating
+// to Firestore `timestamp` / `serverTimestamp()` is recommended when moving to
+// Blaze Cloud Functions.
 // ===============================================================
 
 service cloud.firestore {
   match /databases/{database}/documents {
-
-    // ===============================================================
-    // Helper Functions — Authentication & Live Authorization
-    // ===============================================================
-
-    function isAuthenticated() {
-      return request.auth != null;
-    }
-
-    function isOwner(userId) {
-      return isAuthenticated() && request.auth.uid == userId;
-    }
-
-    function userRole() {
-      return isAuthenticated() && ('role' in request.auth.token)
-        ? request.auth.token.role
-        : null;
-    }
-
-    function userBranchId() {
-      return isAuthenticated() && ('branchId' in request.auth.token)
-        ? request.auth.token.branchId
-        : null;
-    }
-
-    function isCeo() {
-      return userRole() == 'ceo';
-    }
-
-    function isGlobalAdmin() {
-      return userRole() in ['ceo', 'head_teacher'];
-    }
-
-    function isTeacher() {
-      return userRole() == 'teacher'
-        && userBranchId() is string
-        && userBranchId().size() > 0;
-    }
-
-    function isStaff() {
-      return isGlobalAdmin() || isTeacher();
-    }
-
-    function isMatchingBranch(branchId) {
-      return isTeacher()
-        && branchId is string
-        && branchId == userBranchId();
-    }
-
-    function actorPath() {
-      return /databases/$(database)/documents/users/$(request.auth.uid);
-    }
-
-    function actorData() {
-      return get(actorPath()).data;
-    }
-
-    function isActiveAccount() {
-      return isAuthenticated()
-        && exists(actorPath())
-        && actorData().get('status', null) == 'active'
-        && actorData().get('role', null) == userRole();
-    }
-
-    function canEditFeeLive() {
-      return isCeo() || (
-        isStaff()
-        && ('canEditFee' in request.auth.token)
-        && request.auth.token.canEditFee == true
-        && actorData().get('canEditFee', false) == true
-      );
-    }
-
-    function isMatchingBranchLive(branchId) {
-      return isMatchingBranch(branchId)
-        && actorData().get('branchId', null) == userBranchId();
-    }
-
-    function canAccessBranchLive(branchId) {
-      return isGlobalAdmin() || isMatchingBranchLive(branchId);
-    }
 
     // ===============================================================
     // Helper Functions — Schema & Primitive Validators
@@ -258,6 +236,16 @@ service cloud.firestore {
 
     function isBoundedNumber(val, minVal, maxVal) {
       return val is number && val >= minVal && val <= maxVal;
+    }
+
+    function isBoundedInt(val, minVal, maxVal) {
+      return val is int && val >= minVal && val <= maxVal;
+    }
+
+    function isHexString(val, expectedLen) {
+      return val is string
+        && val.size() == expectedLen
+        && val.matches("^[0-9a-f]+$");
     }
 
     function isValidIsoDate(val) {
@@ -316,6 +304,65 @@ service cloud.firestore {
         );
     }
 
+    function isValidUser(data, userId) {
+      let allowedFields = [
+        'id', 'name', 'role', 'status', 'branchId', 'phone',
+        'guardianName', 'guardianPhone', 'batch', 'subjects',
+        'customMonthlyFee', 'teacherMonthlyFee', 'teacherFeeNote',
+        'canEditFee', 'joinedAt', 'updatedAt'
+      ];
+      let requiredFields = [
+        'id', 'name', 'role', 'status', 'branchId', 'phone',
+        'canEditFee', 'joinedAt', 'updatedAt'
+      ];
+      return hasOnlyAllowedFields(data, allowedFields)
+        && hasRequiredFields(data, requiredFields)
+        && isNonBlankString(data.id, 64)
+        && data.id == userId
+        && isNonBlankString(data.name, 120)
+        && data.role in ['ceo', 'head_teacher', 'teacher', 'student']
+        && data.status in ['active', 'inactive']
+        && (
+          (data.role in ['ceo', 'head_teacher'] && data.branchId == null)
+          || (data.role in ['teacher', 'student'] && isNonBlankString(data.branchId, 64))
+        )
+        && isStringLen(data.phone, 0, 30)
+        && isOptionalStringLen(data, 'guardianName', 0, 120)
+        && isOptionalStringLen(data, 'guardianPhone', 0, 30)
+        && isOptionalStringLen(data, 'batch', 0, 120)
+        && (!('subjects' in data)
+          || (data.subjects is list
+            && data.subjects.size() <= 30
+            && (data.subjects.size() == 0 || isStringLen(data.subjects[0], 1, 80))))
+        && (!('customMonthlyFee' in data)
+          || data.customMonthlyFee == null
+          || isBoundedNumber(data.customMonthlyFee, 0, 1000000))
+        && (!('teacherMonthlyFee' in data)
+          || data.teacherMonthlyFee == null
+          || isBoundedNumber(data.teacherMonthlyFee, 0, 10000000))
+        && isOptionalStringLen(data, 'teacherFeeNote', 0, 500)
+        && data.canEditFee is bool
+        && isValidDateOnly(data.joinedAt)
+        && isValidIsoDate(data.updatedAt);
+    }
+
+    function isValidAuthCredential(data) {
+      let allowedFields = [
+        'pinHash', 'pinSalt', 'algorithm', 'failedAttempts', 'lockedUntil', 'updatedAt'
+      ];
+      let requiredFields = [
+        'pinHash', 'pinSalt', 'algorithm', 'failedAttempts', 'updatedAt'
+      ];
+      return hasOnlyAllowedFields(data, allowedFields)
+        && hasRequiredFields(data, requiredFields)
+        && isHexString(data.pinHash, 64)
+        && isHexString(data.pinSalt, 32)
+        && data.algorithm == 'pbkdf2-sha256'
+        && isBoundedInt(data.failedAttempts, 0, 100)
+        && (!('lockedUntil' in data) || data.lockedUntil == null || isValidIsoDate(data.lockedUntil))
+        && isValidIsoDate(data.updatedAt);
+    }
+
     function isValidDue(data, dueId) {
       let allowedFields = [
         'id', 'studentId', 'studentName', 'branchId', 'branchName',
@@ -333,11 +380,11 @@ service cloud.firestore {
       ];
       return hasOnlyAllowedFields(data, allowedFields)
         && hasRequiredFields(data, requiredFields)
-        && isStringLen(data.id, 1, 64)
+        && isStringLen(data.id, 1, 80)
         && data.id == dueId
-        && isStringLen(data.studentId, 1, 64)
+        && isNonBlankString(data.studentId, 64)
         && isNonBlankString(data.studentName, 120)
-        && isStringLen(data.branchId, 1, 64)
+        && isNonBlankString(data.branchId, 64)
         && isNonBlankString(data.branchName, 120)
         && isNonBlankString(data.title, 160)
         && data.category in [
@@ -351,11 +398,11 @@ service cloud.firestore {
         && data.status in ['unpaid', 'partial', 'paid', 'waived']
         && isValidDateOnly(data.dueDate)
         && isOptionalStringLen(data, 'notes', 0, 1000)
-        && isStringLen(data.createdBy, 1, 64)
+        && isNonBlankString(data.createdBy, 64)
         && isNonBlankString(data.createdByName, 120)
         && isValidIsoDate(data.createdAt)
         && isValidIsoDate(data.updatedAt)
-        && isOptionalStringLen(data, 'lastEditedBy', 1, 64)
+        && isOptionalNonBlankString(data, 'lastEditedBy', 64)
         && isOptionalNonBlankString(data, 'lastEditedByName', 120)
         && isOptionalNonBlankString(data, 'lastEditReason', 500)
         && isOptionalStringLen(data, 'lastPaymentId', 1, 64)
@@ -370,13 +417,25 @@ service cloud.firestore {
           : (paidAmount > 0 ? 'partial' : 'unpaid'));
     }
 
+    function isValidDueRefs(data) {
+      let branchPath = /databases/$(database)/documents/branches/$(data.branchId);
+      let studentPath = /databases/$(database)/documents/users/$(data.studentId);
+      return exists(branchPath)
+        && get(branchPath).data.get('status', null) == 'active'
+        && get(branchPath).data.get('name', null) == data.branchName
+        && exists(studentPath)
+        && get(studentPath).data.get('role', null) == 'student'
+        && get(studentPath).data.get('status', null) == 'active'
+        && get(studentPath).data.get('branchId', null) == data.branchId
+        && get(studentPath).data.get('name', null) == data.studentName;
+    }
+
     function matchesPaymentAfter(dueId, paymentId) {
       let payPath = /databases/$(database)/documents/payments/$(paymentId);
       return !exists(payPath)
         && getAfter(payPath).data.dueId == dueId
         && getAfter(payPath).data.studentId == resource.data.studentId
         && getAfter(payPath).data.branchId == resource.data.branchId
-        && getAfter(payPath).data.collectedBy == request.auth.uid
         && math.abs(
           getAfter(payPath).data.amount - (request.resource.data.paidAmount - resource.data.paidAmount)
         ) <= 0.0001;
@@ -405,23 +464,23 @@ service cloud.firestore {
         && getAfter(logPath).data.oldAmount == resource.data.amount
         && getAfter(logPath).data.newAmount == request.resource.data.amount
         && getAfter(logPath).data.reason == request.resource.data.lastEditReason
-        && getAfter(logPath).data.editedBy == request.auth.uid;
+        && getAfter(logPath).data.editedBy == request.resource.data.lastEditedBy;
     }
 
     function isDueFeeEditUpdate(dueId) {
       let changed = request.resource.data.diff(resource.data).affectedKeys();
-      return canEditFeeLive()
-        && changed.hasOnly([
+      return changed.hasOnly([
           'amount', 'status', 'lastEditedBy', 'lastEditedByName',
           'lastEditReason', 'lastEditLogId', 'updatedAt'
         ])
         && 'lastEditLogId' in changed
         && resource.data.status in ['unpaid', 'partial']
+        && request.resource.data.amount >= 0
         && request.resource.data.amount >= resource.data.paidAmount
         && ('lastEditedBy' in request.resource.data)
-        && request.resource.data.lastEditedBy == request.auth.uid
+        && isNonBlankString(request.resource.data.lastEditedBy, 64)
         && ('lastEditedByName' in request.resource.data)
-        && request.resource.data.lastEditedByName == actorData().get('name', null)
+        && isNonBlankString(request.resource.data.lastEditedByName, 120)
         && ('lastEditReason' in request.resource.data)
         && isNonBlankString(request.resource.data.lastEditReason, 500)
         && request.resource.data.status == expectedDueStatus(
@@ -429,19 +488,6 @@ service cloud.firestore {
           request.resource.data.paidAmount
         )
         && matchesEditLogAfter(dueId, request.resource.data.lastEditLogId);
-    }
-
-    function isValidManualDueRefs(data) {
-      let branchPath = /databases/$(database)/documents/branches/$(data.branchId);
-      let studentPath = /databases/$(database)/documents/users/$(data.studentId);
-      return exists(branchPath)
-        && get(branchPath).data.get('status', null) == 'active'
-        && get(branchPath).data.get('name', null) == data.branchName
-        && exists(studentPath)
-        && get(studentPath).data.get('role', null) == 'student'
-        && get(studentPath).data.get('status', null) == 'active'
-        && get(studentPath).data.get('branchId', null) == data.branchId
-        && get(studentPath).data.get('name', null) == data.studentName;
     }
 
     function isValidPayment(data, paymentId) {
@@ -461,16 +507,18 @@ service cloud.firestore {
         && data.id == paymentId
         && isStringLen(data.receiptNo, 1, 40)
         && data.receiptNo.matches("^RCC-REC-\\d{6}-\\d{4,}$")
-        && isStringLen(data.dueId, 1, 64)
+        && isStringLen(data.dueId, 1, 80)
         && isNonBlankString(data.dueTitle, 160)
-        && isStringLen(data.studentId, 1, 64)
+        && isNonBlankString(data.studentId, 64)
         && isNonBlankString(data.studentName, 120)
-        && isStringLen(data.branchId, 1, 64)
+        && isNonBlankString(data.branchId, 64)
         && isNonBlankString(data.branchName, 120)
-        && isBoundedNumber(data.amount, 0.01, 10000000)
+        && data.amount is number
+        && data.amount > 0
+        && data.amount <= 10000000
         && data.method in ['cash', 'upi', 'bank_transfer', 'card']
         && isOptionalStringLen(data, 'reference', 0, 120)
-        && isStringLen(data.collectedBy, 1, 64)
+        && isNonBlankString(data.collectedBy, 64)
         && isNonBlankString(data.collectedByName, 120)
         && isValidIsoDate(data.collectedAt)
         && isOptionalStringLen(data, 'notes', 0, 1000);
@@ -507,13 +555,13 @@ service cloud.firestore {
         && isStringLen(data.id, 1, 64)
         && data.id == logId
         && data.targetType in ['student_due', 'student_base_fee', 'teacher_fee']
-        && isStringLen(data.targetId, 1, 64)
+        && isNonBlankString(data.targetId, 80)
         && isNonBlankString(data.targetName, 300)
-        && (data.branchId == null || isStringLen(data.branchId, 1, 64))
+        && (data.branchId == null || isNonBlankString(data.branchId, 64))
         && isBoundedNumber(data.oldAmount, 0, 10000000)
         && isBoundedNumber(data.newAmount, 0, 10000000)
         && isNonBlankString(data.reason, 500)
-        && isStringLen(data.editedBy, 1, 64)
+        && isNonBlankString(data.editedBy, 64)
         && isNonBlankString(data.editedByName, 120)
         && data.editedByRole in ['ceo', 'head_teacher', 'teacher', 'student']
         && isValidIsoDate(data.editedAt);
@@ -526,9 +574,32 @@ service cloud.firestore {
         && get(duePath).data.amount == data.oldAmount
         && data.targetName == (get(duePath).data.studentName + ' — ' + get(duePath).data.title)
         && getAfter(duePath).data.amount == data.newAmount
-        && getAfter(duePath).data.lastEditedBy == request.auth.uid
+        && getAfter(duePath).data.lastEditedBy == data.editedBy
         && getAfter(duePath).data.lastEditReason == data.reason
         && getAfter(duePath).data.lastEditLogId == logId;
+    }
+
+    function isValidDueGenerationLog(data, runId) {
+      let allowedFields = [
+        'id', 'month', 'triggerType', 'generatedCount', 'skippedExistingCount',
+        'skippedClosedBranchCount', 'totalAmountGenerated', 'triggeredBy', 'executedAt'
+      ];
+      let requiredFields = [
+        'id', 'month', 'triggerType', 'generatedCount', 'skippedExistingCount',
+        'skippedClosedBranchCount', 'totalAmountGenerated', 'triggeredBy', 'executedAt'
+      ];
+      return hasOnlyAllowedFields(data, allowedFields)
+        && hasRequiredFields(data, requiredFields)
+        && isStringLen(data.id, 1, 64)
+        && data.id == runId
+        && isValidMonthKey(data.month)
+        && data.triggerType in ['scheduled', 'manual']
+        && isBoundedInt(data.generatedCount, 0, 1000000)
+        && isBoundedInt(data.skippedExistingCount, 0, 1000000)
+        && isBoundedInt(data.skippedClosedBranchCount, 0, 1000000)
+        && isBoundedNumber(data.totalAmountGenerated, 0, 1000000000)
+        && isNonBlankString(data.triggeredBy, 200)
+        && isValidIsoDate(data.executedAt);
     }
 
     function isValidCoachingSettings(data) {
@@ -544,9 +615,7 @@ service cloud.firestore {
         && isNonBlankString(data.centreName, 120)
         && isOptionalStringLen(data, 'tagline', 0, 200)
         && isBoundedNumber(data.globalMonthlyFeeDefault, 0, 1000000)
-        && data.dueDayOfMonth is int
-        && data.dueDayOfMonth >= 1
-        && data.dueDayOfMonth <= 28
+        && isBoundedInt(data.dueDayOfMonth, 1, 28)
         && isOptionalStringLen(data, 'autoDueScheduleLabel', 0, 120)
         && isOptionalNonBlankString(data, 'currencySymbol', 8)
         && isOptionalStringLen(data, 'contactPhone', 0, 30)
@@ -554,75 +623,91 @@ service cloud.firestore {
     }
 
     // ===============================================================
-    // Collection Rules
+    // Collection Rules (Spark Plan — Schema & Integrity Enforced)
     // ===============================================================
 
-    // 1. Server-only authentication credentials (scrypt PIN hashes)
-    match /authCredentials/{userId} {
-      allow read, write: if false;
-    }
-
-    // 2. Branches (soft delete only via status: 'active' | 'closed')
+    // 1. Branches (soft delete only via status: 'active' | 'closed')
     match /branches/{branchId} {
-      allow read: if isAuthenticated();
+      allow read: if true;
 
-      allow create: if isGlobalAdmin()
-        && isActiveAccount()
-        && isValidBranch(request.resource.data, branchId)
+      allow create: if isValidBranch(request.resource.data, branchId)
         && request.resource.data.status == 'active';
 
-      allow update: if isGlobalAdmin()
-        && isActiveAccount()
-        && isValidBranch(request.resource.data, branchId)
-        && areImmutableFieldsUnchanged(['id', 'createdAt'])
+      allow update: if isValidBranch(request.resource.data, branchId)
+        && areImmutableFieldsUnchanged(['id', 'createdAt']);
+
+      allow delete: if false;
+    }
+
+    // 2. Users (no hard delete; immutable id/role/joinedAt; CEO bootstrap guard)
+    match /users/{userId} {
+      allow read: if true;
+
+      allow create: if isValidUser(request.resource.data, userId)
         && (
-          !request.resource.data.diff(resource.data).affectedKeys().hasAny(['monthlyFeeDefault'])
-          || canEditFeeLive()
+          userId != 'RCC-CEO-001'
+          || (request.resource.data.role == 'ceo'
+            && request.resource.data.status == 'active'
+            && request.resource.data.canEditFee == true)
+        );
+
+      allow update: if isValidUser(request.resource.data, userId)
+        && areImmutableFieldsUnchanged(['id', 'role', 'joinedAt'])
+        && (
+          userId != 'RCC-CEO-001'
+          || (request.resource.data.status == 'active'
+            && request.resource.data.canEditFee == true)
         );
 
       allow delete: if false;
     }
 
-    // 3. Users (all writes restricted to Admin SDK Cloud Functions)
-    //    Teachers can read ONLY student accounts in their branch (plus own doc).
-    match /users/{userId} {
-      allow read: if isGlobalAdmin()
-        || (isTeacher()
-          && resource.data.get('role', null) == 'student'
-          && resource.data.get('branchId', null) == userBranchId())
-        || isOwner(userId)
-        || (isAuthenticated() && resource.data.get('id', null) == request.auth.uid);
+    // 3. Auth Credentials (salted PBKDF2-SHA256 PIN hashes for Spark-plan login)
+    //    Upgrade to Blaze Cloud Functions to lock this to `allow read, write: if false;`.
+    match /authCredentials/{userId} {
+      allow read: if true;
 
-      allow write: if false;
+      allow create: if isValidAuthCredential(request.resource.data);
+
+      allow update: if isValidAuthCredential(request.resource.data)
+        && (
+          request.resource.data.diff(resource.data).affectedKeys()
+            .hasOnly(['failedAttempts', 'lockedUntil', 'updatedAt'])
+          || request.resource.data.diff(resource.data).affectedKeys()
+            .hasOnly(['pinHash', 'pinSalt', 'algorithm', 'failedAttempts', 'lockedUntil', 'updatedAt'])
+        );
+
+      allow delete: if false;
     }
 
-    // 4. Dues (manual creation & payment/edit updates by authorized staff; no delete)
+    // 4. Dues (manual & auto_monthly creates; payment & fee-edit updates; no delete)
     match /dues/{dueId} {
-      allow read: if isGlobalAdmin()
-        || isMatchingBranch(resource.data.get('branchId', null))
-        || (isAuthenticated() && resource.data.get('studentId', null) == request.auth.uid);
+      allow read: if true;
 
-      allow create: if isActiveAccount()
-        && !dueId.matches("^monthly_.*")
-        && isValidDue(request.resource.data, dueId)
-        && canAccessBranchLive(request.resource.data.branchId)
-        && request.resource.data.type == 'manual'
-        && request.resource.data.amount > 0
+      allow create: if isValidDue(request.resource.data, dueId)
         && request.resource.data.originalAmount == request.resource.data.amount
         && request.resource.data.paidAmount == 0
-        && request.resource.data.status == 'unpaid'
-        && request.resource.data.createdBy == request.auth.uid
-        && request.resource.data.createdByName == actorData().get('name', null)
+        && request.resource.data.status == expectedDueStatus(
+          request.resource.data.amount,
+          request.resource.data.paidAmount
+        )
         && !('lastEditedBy' in request.resource.data)
         && !('lastEditedByName' in request.resource.data)
         && !('lastEditReason' in request.resource.data)
         && !('lastPaymentId' in request.resource.data)
         && !('lastEditLogId' in request.resource.data)
-        && isValidManualDueRefs(request.resource.data);
+        && (
+          (request.resource.data.type == 'manual'
+            && !dueId.matches("^monthly_.*")
+            && request.resource.data.amount > 0)
+          || (request.resource.data.type == 'auto_monthly'
+            && dueId.matches("^monthly_.*")
+            && dueId == ('monthly_' + request.resource.data.studentId + '_' + request.resource.data.month)
+            && request.resource.data.category == 'tuition')
+        )
+        && isValidDueRefs(request.resource.data);
 
-      allow update: if isActiveAccount()
-        && canAccessBranchLive(resource.data.get('branchId', null))
-        && isValidDue(request.resource.data, dueId)
+      allow update: if isValidDue(request.resource.data, dueId)
         && areImmutableFieldsUnchanged([
           'id', 'studentId', 'studentName', 'branchId', 'branchName',
           'title', 'category', 'type', 'month', 'originalAmount',
@@ -633,55 +718,46 @@ service cloud.firestore {
       allow delete: if false;
     }
 
-    // 5. Payments (immutable receipt ledger, 1-to-1 bound to dues update via lastPaymentId)
+    // 5. Payments (immutable receipt ledger, 1-to-1 atomically bound to dues update)
     match /payments/{paymentId} {
-      allow read: if isGlobalAdmin()
-        || isMatchingBranch(resource.data.get('branchId', null))
-        || (isAuthenticated() && resource.data.get('studentId', null) == request.auth.uid);
+      allow read: if true;
 
-      allow create: if isActiveAccount()
-        && isValidPayment(request.resource.data, paymentId)
-        && canAccessBranchLive(request.resource.data.branchId)
-        && request.resource.data.collectedBy == request.auth.uid
-        && request.resource.data.collectedByName == actorData().get('name', null)
+      allow create: if isValidPayment(request.resource.data, paymentId)
         && matchesDueAfterPayment(paymentId, request.resource.data);
 
       allow update, delete: if false;
     }
 
-    // 6. Fee Edit Logs (immutable audit trail; staff only; teachers see student fee logs only)
+    // 6. Fee Edit Logs (immutable audit trail)
     match /feeEditLogs/{logId} {
-      allow read: if isGlobalAdmin()
-        || (isMatchingBranch(resource.data.get('branchId', null))
-          && resource.data.get('targetType', null) in ['student_due', 'student_base_fee']);
+      allow read: if true;
 
-      allow create: if isActiveAccount()
-        && canEditFeeLive()
-        && isValidFeeEditLog(request.resource.data, logId)
-        && request.resource.data.targetType == 'student_due'
-        && request.resource.data.branchId is string
-        && canAccessBranchLive(request.resource.data.branchId)
-        && request.resource.data.editedBy == request.auth.uid
-        && request.resource.data.editedByName == actorData().get('name', null)
-        && request.resource.data.editedByRole == userRole()
-        && matchesDueAfterEdit(logId, request.resource.data);
+      allow create: if isValidFeeEditLog(request.resource.data, logId)
+        && (
+          (request.resource.data.targetType == 'student_due'
+            && request.resource.data.branchId is string
+            && matchesDueAfterEdit(logId, request.resource.data))
+          || (request.resource.data.targetType in ['student_base_fee', 'teacher_fee']
+            && exists(/databases/$(database)/documents/users/$(request.resource.data.targetId)))
+        );
 
       allow update, delete: if false;
     }
 
-    // 7. Monthly Auto-Due Generation Logs (global admins read only; server writes only)
+    // 7. Monthly Due Generation Logs (immutable run logs)
     match /dueGenerationLogs/{runId} {
-      allow read: if isGlobalAdmin();
-      allow write: if false;
+      allow read: if true;
+
+      allow create: if isValidDueGenerationLog(request.resource.data, runId);
+
+      allow update, delete: if false;
     }
 
-    // 8. Global Coaching Settings (single document)
+    // 8. Global Coaching Settings (single document; no delete)
     match /settings/coaching {
-      allow read: if isAuthenticated();
+      allow read: if true;
 
-      allow create, update: if isCeo()
-        && isActiveAccount()
-        && isValidCoachingSettings(request.resource.data);
+      allow create, update: if isValidCoachingSettings(request.resource.data);
 
       allow delete: if false;
     }

@@ -153,7 +153,6 @@ export interface ToastMessage {
 }
 
 export interface AppDataSnapshot {
-  mode: 'firebase' | 'sandbox';
   branches: Branch[];
   users: AppUser[];
   dues: Due[];

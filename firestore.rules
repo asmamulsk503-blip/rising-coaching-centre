@@ -75,6 +75,7 @@ rules_version = '2';
 //     - role: 'ceo' | 'head_teacher' | 'teacher' | 'student' (required, immutable)
 //     - status: 'active' | 'inactive' (required)
 //     - branchId: string (1..64, non-blank) for teacher/student | null for ceo/head_teacher
+//     - branchIds: list<string> (optional, teachers only; 1..30 non-blank branch IDs, each 1..64, containing branchId) | null (optional, non-teachers only)
 //     - phone: string (required, 0..30)
 //     - guardianName: string (optional, 0..120)
 //     - guardianPhone: string (optional, 0..30)
@@ -337,9 +338,49 @@ service cloud.firestore {
         );
     }
 
+    function isValidBranchIdAt(ids, idx) {
+      return ids.size() <= idx || isNonBlankString(ids[idx], 64);
+    }
+
+    function isValidBranchIdList(ids) {
+      return ids is list
+        && ids.size() >= 1
+        && ids.size() <= 30
+        && isValidBranchIdAt(ids, 0)
+        && isValidBranchIdAt(ids, 1)
+        && isValidBranchIdAt(ids, 2)
+        && isValidBranchIdAt(ids, 3)
+        && isValidBranchIdAt(ids, 4)
+        && isValidBranchIdAt(ids, 5)
+        && isValidBranchIdAt(ids, 6)
+        && isValidBranchIdAt(ids, 7)
+        && isValidBranchIdAt(ids, 8)
+        && isValidBranchIdAt(ids, 9)
+        && isValidBranchIdAt(ids, 10)
+        && isValidBranchIdAt(ids, 11)
+        && isValidBranchIdAt(ids, 12)
+        && isValidBranchIdAt(ids, 13)
+        && isValidBranchIdAt(ids, 14)
+        && isValidBranchIdAt(ids, 15)
+        && isValidBranchIdAt(ids, 16)
+        && isValidBranchIdAt(ids, 17)
+        && isValidBranchIdAt(ids, 18)
+        && isValidBranchIdAt(ids, 19)
+        && isValidBranchIdAt(ids, 20)
+        && isValidBranchIdAt(ids, 21)
+        && isValidBranchIdAt(ids, 22)
+        && isValidBranchIdAt(ids, 23)
+        && isValidBranchIdAt(ids, 24)
+        && isValidBranchIdAt(ids, 25)
+        && isValidBranchIdAt(ids, 26)
+        && isValidBranchIdAt(ids, 27)
+        && isValidBranchIdAt(ids, 28)
+        && isValidBranchIdAt(ids, 29);
+    }
+
     function isValidUser(data, userId) {
       let allowedFields = [
-        'id', 'name', 'role', 'status', 'branchId', 'phone',
+        'id', 'name', 'role', 'status', 'branchId', 'branchIds', 'phone',
         'guardianName', 'guardianPhone', 'batch', 'subjects',
         'customMonthlyFee', 'teacherMonthlyFee', 'teacherFeeNote',
         'canEditFee', 'joinedAt', 'updatedAt'
@@ -358,6 +399,13 @@ service cloud.firestore {
         && (
           (data.role in ['ceo', 'head_teacher'] && data.branchId == null)
           || (data.role in ['teacher', 'student'] && isNonBlankString(data.branchId, 64))
+        )
+        && (
+          !('branchIds' in data)
+          || (data.role == 'teacher'
+            && isValidBranchIdList(data.branchIds)
+            && data.branchId in data.branchIds)
+          || (data.role != 'teacher' && data.branchIds == null)
         )
         && isStringLen(data.phone, 0, 30)
         && isOptionalStringLen(data, 'guardianName', 0, 120)
@@ -734,7 +782,9 @@ service cloud.firestore {
         && get(markerPath).data.get('role', null) in ['ceo', 'head_teacher', 'teacher']
         && get(markerPath).data.get('role', null) == data.markedByRole
         && (data.markedByRole != 'teacher'
-          || get(markerPath).data.get('branchId', null) == data.branchId)
+          || get(markerPath).data.get('branchId', null) == data.branchId
+          || (get(markerPath).data.get('branchIds', null) is list
+            && data.branchId in get(markerPath).data.get('branchIds', [])))
         && exists(studentPath)
         && get(studentPath).data.get('role', null) == 'student'
         && get(studentPath).data.get('branchId', null) == data.branchId

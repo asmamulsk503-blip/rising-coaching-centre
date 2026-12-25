@@ -35,7 +35,9 @@ import {
   generateId,
   generateReceiptNo,
   getCurrentMonthKey,
-  normalizeUserId
+  getUserBranchIds,
+  normalizeUserId,
+  userHasBranchAccess
 } from './format';
 
 const SESSION_USER_KEY = 'rcc_active_user_id_v2';
@@ -323,22 +325,41 @@ export function subscribeAppData(
     )
   );
 
-  // Users (client-side sorting avoids requiring composite indexes on Spark plan)
+  // Teacher branch access list (supports multi-branch teachers + legacy single branchId)
+  const teacherBranchIds = currentUser.role === 'teacher' ? getUserBranchIds(currentUser) : [];
+  const scopedBranchQuery = (colName: string) => {
+    if (teacherBranchIds.length === 1) {
+      return query(collection(database, colName), where('branchId', '==', teacherBranchIds[0]));
+    }
+    if (teacherBranchIds.length > 1 && teacherBranchIds.length <= 30) {
+      return query(collection(database, colName), where('branchId', 'in', teacherBranchIds));
+    }
+    return collection(database, colName);
+  };
+
+  // Users (client-side sorting & multi-branch filtering avoids composite indexes on Spark plan)
   const usersQuery = isGlobal
     ? collection(database, 'users')
     : isStudent
       ? query(collection(database, 'users'), where('id', '==', currentUser.id))
-      : query(
-          collection(database, 'users'),
-          where('role', '==', 'student'),
-          where('branchId', '==', currentUser.branchId)
-        );
+      : teacherBranchIds.length === 1
+        ? query(
+            collection(database, 'users'),
+            where('role', '==', 'student'),
+            where('branchId', '==', teacherBranchIds[0])
+          )
+        : query(collection(database, 'users'), where('role', '==', 'student'));
 
   unsubs.push(
     onSnapshot(
       usersQuery,
       (snap) => {
-        const loaded = snap.docs.map((d) => ({ id: d.id, ...d.data() } as AppUser));
+        const loaded = snap.docs
+          .map((d) => ({ id: d.id, ...d.data() } as AppUser))
+          .filter((u) => {
+            if (isGlobal || isStudent) return true;
+            return u.role === 'student' && Boolean(u.branchId && teacherBranchIds.includes(u.branchId));
+          });
         if (!isGlobal && !isStudent && !loaded.some((u) => u.id === currentUser.id)) {
           loaded.push(currentUser);
         }
@@ -354,7 +375,7 @@ export function subscribeAppData(
     ? collection(database, 'dues')
     : isStudent
       ? query(collection(database, 'dues'), where('studentId', '==', currentUser.id))
-      : query(collection(database, 'dues'), where('branchId', '==', currentUser.branchId));
+      : scopedBranchQuery('dues');
 
   unsubs.push(
     onSnapshot(
@@ -362,6 +383,7 @@ export function subscribeAppData(
       (snap) => {
         state.dues = snap.docs
           .map((d) => ({ id: d.id, ...d.data() } as Due))
+          .filter((d) => isGlobal || isStudent || teacherBranchIds.includes(d.branchId))
           .sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
         emit();
       },
@@ -374,7 +396,7 @@ export function subscribeAppData(
     ? collection(database, 'payments')
     : isStudent
       ? query(collection(database, 'payments'), where('studentId', '==', currentUser.id))
-      : query(collection(database, 'payments'), where('branchId', '==', currentUser.branchId));
+      : scopedBranchQuery('payments');
 
   unsubs.push(
     onSnapshot(
@@ -382,6 +404,7 @@ export function subscribeAppData(
       (snap) => {
         state.payments = snap.docs
           .map((d) => ({ id: d.id, ...d.data() } as Payment))
+          .filter((p) => isGlobal || isStudent || teacherBranchIds.includes(p.branchId))
           .sort((a, b) => (b.collectedAt || '').localeCompare(a.collectedAt || ''));
         emit();
       },
@@ -389,21 +412,23 @@ export function subscribeAppData(
     )
   );
 
-  // Fee Edit Audit Logs (staff only; teachers restricted to student logs)
+  // Fee Edit Audit Logs (staff only; teachers restricted to student logs in their assigned branches)
   if (!isStudent) {
     const editLogsQuery = isGlobal
       ? collection(database, 'feeEditLogs')
-      : query(
-          collection(database, 'feeEditLogs'),
-          where('branchId', '==', currentUser.branchId)
-        );
+      : scopedBranchQuery('feeEditLogs');
     unsubs.push(
       onSnapshot(
         editLogsQuery,
         (snap) => {
           state.feeEditLogs = snap.docs
             .map((d) => ({ id: d.id, ...d.data() } as FeeEditLog))
-            .filter((l) => isGlobal || l.targetType === 'student_due' || l.targetType === 'student_base_fee')
+            .filter(
+              (l) =>
+                isGlobal ||
+                (Boolean(l.branchId && teacherBranchIds.includes(l.branchId)) &&
+                  (l.targetType === 'student_due' || l.targetType === 'student_base_fee'))
+            )
             .sort((a, b) => (b.editedAt || '').localeCompare(a.editedAt || ''));
           emit();
         },
@@ -596,6 +621,7 @@ export interface CreateUserInput {
   role: UserRole;
   pin: string;
   branchId: string | null;
+  branchIds?: string[];
   phone: string;
   guardianName?: string;
   guardianPhone?: string;
@@ -617,8 +643,15 @@ export async function createUserAccount(input: CreateUserInput): Promise<AppUser
   if (!isValidPinFormat(cleanPin)) {
     throw new Error('PIN must be 4 to 8 numeric digits.');
   }
-  if ((input.role === 'teacher' || input.role === 'student') && !input.branchId) {
-    throw new Error('Teachers and students must be assigned to a branch.');
+  const normalizedTeacherBranchIds =
+    input.role === 'teacher'
+      ? getUserBranchIds({ branchId: input.branchId, branchIds: input.branchIds })
+      : [];
+  if (input.role === 'teacher' && normalizedTeacherBranchIds.length === 0) {
+    throw new Error('Teachers must be assigned to at least one branch.');
+  }
+  if (input.role === 'student' && !input.branchId) {
+    throw new Error('Students must be assigned to a branch.');
   }
 
   const userRef = doc(database, 'users', userId);
@@ -635,7 +668,13 @@ export async function createUserAccount(input: CreateUserInput): Promise<AppUser
     name: input.name.trim(),
     role: input.role,
     status: 'active',
-    branchId: input.role === 'ceo' || input.role === 'head_teacher' ? null : input.branchId,
+    branchId:
+      input.role === 'ceo' || input.role === 'head_teacher'
+        ? null
+        : input.role === 'teacher'
+          ? normalizedTeacherBranchIds[0]
+          : input.branchId,
+    branchIds: input.role === 'teacher' ? normalizedTeacherBranchIds : undefined,
     phone: input.phone.trim(),
     guardianName: input.guardianName?.trim() || undefined,
     guardianPhone: input.guardianPhone?.trim() || undefined,
@@ -681,6 +720,7 @@ export async function updateUserProfile(
       | 'name'
       | 'phone'
       | 'branchId'
+      | 'branchIds'
       | 'status'
       | 'batch'
       | 'guardianName'
@@ -750,6 +790,9 @@ export async function addManualDue(
   }
   const student = data.users.find((u) => u.id === input.studentId && u.role === 'student');
   if (!student || !student.branchId) throw new Error('Student not found.');
+  if (!userHasBranchAccess(actor, student.branchId)) {
+    throw new Error('You do not have access to this student’s branch.');
+  }
   const branch = data.branches.find((b) => b.id === student.branchId);
   const now = new Date().toISOString();
   const due: Due = {
@@ -1120,8 +1163,8 @@ export function subscribeAttendanceForDate(
       const map: Record<string, AttendanceRecord> = {};
       snap.docs.forEach((docSnap) => {
         const record = { id: docSnap.id, ...docSnap.data() } as AttendanceRecord;
-        // Scope branch teachers strictly to their assigned branch.
-        if (actor.role === 'teacher' && record.branchId !== actor.branchId) {
+        // Scope branch teachers strictly to their assigned branch(es).
+        if (actor.role === 'teacher' && !userHasBranchAccess(actor, record.branchId)) {
           return;
         }
         const targetKey = scope === 'teachers' ? record.teacherId : record.studentId;
@@ -1182,8 +1225,8 @@ export async function saveAttendanceBatch(
       if (!target.branchId) {
         throw new Error(`Student ${target.name} has no assigned branch.`);
       }
-      if (actor.role === 'teacher' && target.branchId !== actor.branchId) {
-        throw new Error('Teachers can only mark attendance for students in their assigned branch.');
+      if (actor.role === 'teacher' && !userHasBranchAccess(actor, target.branchId)) {
+        throw new Error('Teachers can only mark attendance for students in their assigned branches.');
       }
     } else {
       if (target.role !== 'teacher' && target.role !== 'head_teacher') continue;

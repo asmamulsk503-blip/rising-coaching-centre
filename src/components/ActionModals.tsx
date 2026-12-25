@@ -35,7 +35,13 @@ import {
   toggleBranchStatus,
   updateUserProfile
 } from '../lib/dataService';
-import { formatDateTime, formatINR, formatMonthLabel, getCurrentMonthKey } from '../lib/format';
+import {
+  formatDateTime,
+  formatINR,
+  formatMonthLabel,
+  getCurrentMonthKey,
+  getUserBranchIds
+} from '../lib/format';
 
 // ── Branch Create / Edit Modal ──────────────────────────────────
 export function BranchModal({
@@ -230,6 +236,7 @@ export function UserModal({
   const [name, setName] = useState('');
   const [pin, setPin] = useState('');
   const [branchId, setBranchId] = useState('');
+  const [selectedBranchIds, setSelectedBranchIds] = useState<string[]>([]);
   const [phone, setPhone] = useState('');
   const [batch, setBatch] = useState('');
   const [guardianName, setGuardianName] = useState('');
@@ -242,16 +249,32 @@ export function UserModal({
   const [err, setErr] = useState('');
 
   const activeBranches = branches.filter((b) => b.status === 'active');
+  const actorBranchIds = getUserBranchIds(actor);
+
+  // For teachers, show all active branches plus any currently assigned closed branch.
+  const teacherBranchOptions = branches.filter(
+    (b) => b.status === 'active' || selectedBranchIds.includes(b.id)
+  );
+
+  // For students, multi-branch teachers may pick among all of their assigned branches.
+  const studentBranchOptions = branches.filter((b) => {
+    if (actor.role === 'teacher') {
+      return actorBranchIds.includes(b.id) && (b.status === 'active' || b.id === branchId);
+    }
+    return b.status === 'active' || b.id === branchId;
+  });
 
   useEffect(() => {
     if (!open) return;
     setErr('');
     if (editingUser) {
+      const existingBranchIds = getUserBranchIds(editingUser);
       setRole(editingUser.role);
       setUserId(editingUser.id);
       setName(editingUser.name);
       setPin('');
-      setBranchId(editingUser.branchId || '');
+      setBranchId(editingUser.branchId || existingBranchIds[0] || '');
+      setSelectedBranchIds(existingBranchIds);
       setPhone(editingUser.phone || '');
       setBatch(editingUser.batch || '');
       setGuardianName(editingUser.guardianName || '');
@@ -262,12 +285,17 @@ export function UserModal({
       setCanEditFee(editingUser.canEditFee);
     } else {
       const nextRole = actor.role === 'teacher' ? 'student' : defaultRole;
+      const defaultBranchId =
+        actor.role === 'teacher'
+          ? (actorBranchIds[0] || '')
+          : (activeBranches[0]?.id || '');
       setRole(nextRole);
       const prefix = nextRole === 'student' ? 'RCC-STU' : nextRole === 'teacher' ? 'RCC-TCH' : nextRole === 'head_teacher' ? 'RCC-HT' : 'RCC-CEO';
       setUserId(`${prefix}-${Math.floor(2000 + Math.random() * 7999)}`);
       setName('');
       setPin(String(Math.floor(1000 + Math.random() * 9000)));
-      setBranchId(actor.role === 'teacher' ? actor.branchId || '' : activeBranches[0]?.id || '');
+      setBranchId(defaultBranchId);
+      setSelectedBranchIds(defaultBranchId ? [defaultBranchId] : []);
       setPhone('');
       setBatch('');
       setGuardianName('');
@@ -279,9 +307,26 @@ export function UserModal({
     }
   }, [open, editingUser, defaultRole, actor.role, actor.branchId]);
 
+  const toggleTeacherBranch = (id: string) => {
+    setErr('');
+    setSelectedBranchIds((prev) =>
+      prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id]
+    );
+  };
+
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
     setErr('');
+
+    if (role === 'teacher' && selectedBranchIds.length === 0) {
+      setErr('Select at least one branch for this teacher.');
+      return;
+    }
+    if (role === 'student' && !branchId) {
+      setErr('Select a branch for this student.');
+      return;
+    }
+
     setBusy(true);
     try {
       const parsedSubjects = subjects
@@ -289,11 +334,20 @@ export function UserModal({
         .map((s) => s.trim())
         .filter(Boolean);
 
+      const resolvedBranchId =
+        role === 'ceo' || role === 'head_teacher'
+          ? null
+          : role === 'teacher'
+            ? selectedBranchIds[0]
+            : branchId;
+      const resolvedBranchIds = role === 'teacher' ? selectedBranchIds : undefined;
+
       if (editingUser) {
         await updateUserProfile(editingUser.id, {
           name: name.trim(),
           phone: phone.trim(),
-          branchId: role === 'ceo' || role === 'head_teacher' ? null : branchId,
+          branchId: resolvedBranchId,
+          ...(role === 'teacher' ? { branchIds: resolvedBranchIds } : {}),
           batch: batch.trim() || undefined,
           guardianName: guardianName.trim() || undefined,
           guardianPhone: guardianPhone.trim() || undefined,
@@ -307,7 +361,8 @@ export function UserModal({
           name,
           role,
           pin,
-          branchId: role === 'ceo' || role === 'head_teacher' ? null : branchId,
+          branchId: resolvedBranchId,
+          branchIds: resolvedBranchIds,
           phone,
           batch,
           guardianName,
@@ -328,7 +383,6 @@ export function UserModal({
   };
 
   const canAssignRole = actor.role === 'ceo' || actor.role === 'head_teacher';
-  const showBranchPicker = role === 'teacher' || role === 'student';
 
   return (
     <GlassDialog
@@ -396,19 +450,64 @@ export function UserModal({
           </div>
         )}
 
-        {showBranchPicker && (
+        {role === 'teacher' && (
+          <fieldset className="branch-fieldset">
+            <legend>Assigned Branches (select one or more)</legend>
+            {teacherBranchOptions.length === 0 ? (
+              <p className="field-hint">No active branches found. Create a branch first.</p>
+            ) : (
+              <>
+                <div className="branch-checkbox-grid">
+                  {teacherBranchOptions.map((b) => {
+                    const checked = selectedBranchIds.includes(b.id);
+                    return (
+                      <label key={b.id} className="branch-checkbox-card">
+                        <input
+                          type="checkbox"
+                          name="teacherBranches"
+                          value={b.id}
+                          checked={checked}
+                          onChange={() => toggleTeacherBranch(b.id)}
+                        />
+                        <span className="branch-checkbox-meta">
+                          <span className="branch-checkbox-title">
+                            <span>{b.name}</span>
+                            <span className="badge badge-neutral">{b.code}</span>
+                            {b.status === 'closed' && (
+                              <span className="badge badge-warning">Closed</span>
+                            )}
+                          </span>
+                          <span className="branch-checkbox-sub">
+                            Default ₹{b.monthlyFeeDefault}/mo
+                          </span>
+                        </span>
+                      </label>
+                    );
+                  })}
+                </div>
+                <span className="field-hint" style={{ display: 'block', marginTop: '0.4rem' }}>
+                  {selectedBranchIds.length === 0
+                    ? 'Select at least one branch.'
+                    : `${selectedBranchIds.length} branch${selectedBranchIds.length === 1 ? '' : 'es'} selected — teacher can view, manage, and take attendance across all selected branches.`}
+                </span>
+              </>
+            )}
+          </fieldset>
+        )}
+
+        {role === 'student' && (
           <div className="field">
             <label htmlFor="u-branch">Assigned Branch</label>
             <select
               id="u-branch"
               className="select"
               value={branchId}
-              disabled={actor.role === 'teacher'}
+              disabled={actor.role === 'teacher' && studentBranchOptions.length <= 1}
               onChange={(e) => setBranchId(e.target.value)}
               required
             >
               <option value="">Select branch…</option>
-              {activeBranches.map((b) => (
+              {studentBranchOptions.map((b) => (
                 <option key={b.id} value={b.id}>
                   {b.name} ({b.code}) — Default ₹{b.monthlyFeeDefault}/mo
                 </option>

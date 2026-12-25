@@ -12,7 +12,14 @@ import {
 } from 'lucide-react';
 import type { AppDataSnapshot, AppTab, AppUser, Due, Payment } from '../types/models';
 import { CATEGORY_LABELS, ROLE_LABELS } from '../types/models';
-import { formatDate, formatINR, formatMonthLabel, getCurrentMonthKey } from '../lib/format';
+import {
+  formatDate,
+  formatINR,
+  formatMonthLabel,
+  getCurrentMonthKey,
+  getUserBranchIds,
+  userHasBranchAccess
+} from '../lib/format';
 
 interface OverviewPageProps {
   user: AppUser;
@@ -39,22 +46,32 @@ export function OverviewPage({
   const isGlobal = user.role === 'ceo' || user.role === 'head_teacher';
   const activeMonth = getCurrentMonthKey();
 
-  const effectiveBranchId = isGlobal ? selectedBranchId : user.branchId || 'ALL';
-
   const scopedDues = data.dues.filter((d) => {
     if (isStudent) return d.studentId === user.id;
-    return effectiveBranchId === 'ALL' ? true : d.branchId === effectiveBranchId;
+    if (!userHasBranchAccess(user, d.branchId)) return false;
+    return selectedBranchId === 'ALL' ? true : d.branchId === selectedBranchId;
   });
 
   const scopedPayments = data.payments.filter((p) => {
     if (isStudent) return p.studentId === user.id;
-    return effectiveBranchId === 'ALL' ? true : p.branchId === effectiveBranchId;
+    if (!userHasBranchAccess(user, p.branchId)) return false;
+    return selectedBranchId === 'ALL' ? true : p.branchId === selectedBranchId;
   });
 
   const scopedStudents = data.users.filter((u) => {
     if (u.role !== 'student' || u.status !== 'active') return false;
-    return effectiveBranchId === 'ALL' ? true : u.branchId === effectiveBranchId;
+    if (!userHasBranchAccess(user, u.branchId)) return false;
+    return selectedBranchId === 'ALL' ? true : u.branchId === selectedBranchId;
   });
+
+  const branchLabel =
+    selectedBranchId !== 'ALL'
+      ? data.branches.find((b) => b.id === selectedBranchId)?.name || selectedBranchId
+      : user.role === 'teacher'
+        ? getUserBranchIds(user)
+            .map((id) => data.branches.find((b) => b.id === id)?.name || id)
+            .join(', ')
+        : '';
 
   const activeBranches = data.branches.filter((b) => b.status === 'active');
   const closedBranches = data.branches.filter((b) => b.status === 'closed');
@@ -79,9 +96,7 @@ export function OverviewPage({
           </h1>
           <p>
             {ROLE_LABELS[user.role]} · {formatMonthLabel(activeMonth)}
-            {effectiveBranchId !== 'ALL' && (
-              <> · {data.branches.find((b) => b.id === effectiveBranchId)?.name || effectiveBranchId}</>
-            )}
+            {branchLabel && <> · {branchLabel}</>}
           </p>
         </div>
 

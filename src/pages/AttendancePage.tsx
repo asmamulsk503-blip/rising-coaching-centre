@@ -28,7 +28,9 @@ import {
   formatDateTime,
   getInitials,
   getLocalTodayDate,
-  shiftLocalDate
+  getUserBranchIds,
+  shiftLocalDate,
+  userHasBranchAccess
 } from '../lib/format';
 
 const LANG_STORAGE_KEY = 'rcc_attendance_lang';
@@ -71,7 +73,8 @@ export function AttendancePage({
 
   // Strict RBAC guard: non-admins can NEVER switch to or view teacher attendance.
   const effectiveScope: AttendanceScope = isAdmin ? scope : 'students';
-  const effectiveBranchId = isAdmin ? selectedBranchId : user.branchId || 'ALL';
+  const assignedBranchIds = useMemo(() => getUserBranchIds(user), [user]);
+  const showBranchLabel = isAdmin || assignedBranchIds.length > 1;
   const copy = ATTENDANCE_COPY[lang];
   const today = getLocalTodayDate();
 
@@ -124,17 +127,20 @@ export function AttendancePage({
         if (u.status !== 'active') return false;
         if (effectiveScope === 'students') {
           if (u.role !== 'student') return false;
-          if (effectiveBranchId !== 'ALL' && u.branchId !== effectiveBranchId) return false;
+          if (!userHasBranchAccess(user, u.branchId)) return false;
+          if (selectedBranchId !== 'ALL' && u.branchId !== selectedBranchId) return false;
           return true;
         }
         // Teacher attendance (Admins only)
         if (u.role !== 'teacher' && u.role !== 'head_teacher') return false;
-        if (effectiveBranchId !== 'ALL' && u.branchId && u.branchId !== effectiveBranchId) return false;
-        if (effectiveBranchId !== 'ALL' && !u.branchId) return false;
+        if (selectedBranchId !== 'ALL') {
+          const teacherBranches = getUserBranchIds(u);
+          if (!teacherBranches.includes(selectedBranchId)) return false;
+        }
         return true;
       })
       .sort((a, b) => a.name.localeCompare(b.name));
-  }, [data.users, effectiveScope, effectiveBranchId]);
+  }, [data.users, effectiveScope, selectedBranchId, user]);
 
   const batchOptions = useMemo(() => {
     if (effectiveScope !== 'students') return [];
@@ -529,7 +535,14 @@ export function AttendancePage({
               const saved = savedMap[person.id];
               const status = getEffectiveStatus(person.id);
               const isDirty = draftMap[person.id] !== undefined && draftMap[person.id] !== saved?.status;
-              const branch = person.branchId ? branchMap.get(person.branchId) : null;
+              const branchLabel =
+                effectiveScope === 'students'
+                  ? person.branchId
+                    ? branchMap.get(person.branchId)?.name || person.branchId
+                    : copy.allBranches
+                  : getUserBranchIds(person)
+                      .map((id) => branchMap.get(id)?.name || id)
+                      .join(', ') || copy.allBranches;
               const avatarCls =
                 status === 'present'
                   ? 'avatar-success'
@@ -565,10 +578,10 @@ export function AttendancePage({
                         {effectiveScope === 'students'
                           ? person.batch?.trim() || copy.generalBatch
                           : `${ROLE_LABELS[person.role]}${person.subjects?.length ? ` · ${person.subjects.join(', ')}` : ''}`}
-                        {isAdmin && (
+                        {showBranchLabel && (
                           <>
                             {' · '}
-                            {branch ? branch.name : copy.allBranches}
+                            {branchLabel}
                           </>
                         )}
                       </div>

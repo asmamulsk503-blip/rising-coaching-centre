@@ -59,7 +59,8 @@ export interface AppUser {
   name: string;
   role: UserRole;
   status: UserStatus;
-  branchId: string | null; // null for CEO / Head Teacher (all branches)
+  branchId: string | null; // null for CEO / Head Teacher (all branches); primary branch for teachers
+  branchIds?: string[]; // assigned branches for teachers (supports multi-branch assignment)
   phone: string;
   guardianName?: string; // for students
   guardianPhone?: string; // for students

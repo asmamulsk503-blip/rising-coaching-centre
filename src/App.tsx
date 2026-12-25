@@ -26,7 +26,14 @@ import type {
 } from './types/models';
 import { ROLE_LABELS } from './types/models';
 import { logoutSession, subscribeAppData, subscribeSession } from './lib/dataService';
-import { formatINR, generateId, getInitials, withViewTransition } from './lib/format';
+import {
+  formatINR,
+  generateId,
+  getInitials,
+  getUserBranchIds,
+  userHasBranchAccess,
+  withViewTransition
+} from './lib/format';
 import { LoginView } from './components/LoginView';
 import { DeveloperWatermark } from './components/DeveloperWatermark';
 import { InstallPwaBanner } from './components/InstallPwaBanner';
@@ -229,8 +236,23 @@ export function App() {
   }
 
   const isGlobal = currentUser.role === 'ceo' || currentUser.role === 'head_teacher';
+  const teacherBranchIds = currentUser.role === 'teacher' ? getUserBranchIds(currentUser) : [];
+  const canFilterBranches = isGlobal || teacherBranchIds.length > 1;
+  const visibleBranchFilterOptions = (data?.branches || []).filter(
+    (b) => isGlobal || teacherBranchIds.includes(b.id)
+  );
+  const activeBranchFilter =
+    selectedBranchId !== 'ALL' &&
+    !isGlobal &&
+    !teacherBranchIds.includes(selectedBranchId)
+      ? 'ALL'
+      : selectedBranchId;
+
   const branchStudents = (data?.users || []).filter(
-    (u) => u.role === 'student' && (isGlobal ? (selectedBranchId === 'ALL' || u.branchId === selectedBranchId) : u.branchId === currentUser.branchId)
+    (u) =>
+      u.role === 'student' &&
+      userHasBranchAccess(currentUser, u.branchId) &&
+      (activeBranchFilter === 'ALL' || u.branchId === activeBranchFilter)
   );
 
   return (
@@ -321,16 +343,16 @@ export function App() {
             )}
           </div>
 
-          {isGlobal && data && (
+          {canFilterBranches && data && (
             <div className="mobile-branch-bar">
               <select
                 className="branch-select-pill"
                 aria-label="Filter active branch"
-                value={selectedBranchId}
+                value={activeBranchFilter}
                 onChange={(e) => setSelectedBranchId(e.target.value)}
               >
-                <option value="ALL">All Branches</option>
-                {data.branches.map((b) => (
+                <option value="ALL">{isGlobal ? 'All Branches' : 'All My Branches'}</option>
+                {visibleBranchFilterOptions.map((b) => (
                   <option key={b.id} value={b.id}>
                     {b.name}{b.status === 'closed' ? ' (Closed)' : ''}
                   </option>
@@ -353,7 +375,7 @@ export function App() {
                 <OverviewPage
                   user={currentUser}
                   data={data}
-                  selectedBranchId={selectedBranchId}
+                  selectedBranchId={activeBranchFilter}
                   onNavigate={navigate}
                   onOpenManualDue={() => setManualDueModal({ open: true })}
                   onOpenAutoDue={() => setAutoDueOpen(true)}
@@ -366,7 +388,7 @@ export function App() {
                 <AttendancePage
                   user={currentUser}
                   data={data}
-                  selectedBranchId={selectedBranchId}
+                  selectedBranchId={activeBranchFilter}
                   onToast={pushToast}
                 />
               )}
@@ -375,7 +397,7 @@ export function App() {
                 <FeesPage
                   user={currentUser}
                   data={data}
-                  selectedBranchId={selectedBranchId}
+                  selectedBranchId={activeBranchFilter}
                   onOpenManualDue={() => setManualDueModal({ open: true })}
                   onOpenAutoDue={() => setAutoDueOpen(true)}
                   onOpenEditDue={(due) => setEditFeeTarget({ kind: 'due', due })}
@@ -388,7 +410,7 @@ export function App() {
                 <StudentsPage
                   user={currentUser}
                   data={data}
-                  selectedBranchId={selectedBranchId}
+                  selectedBranchId={activeBranchFilter}
                   onAddStudent={() => setUserModal({ open: true, editing: null, defaultRole: 'student' })}
                   onEditStudent={(st) => setUserModal({ open: true, editing: st, defaultRole: 'student' })}
                   onEditStudentFee={(st, branchDefault) => setEditFeeTarget({ kind: 'student_base', user: st, branchDefault })}
@@ -416,7 +438,7 @@ export function App() {
                 <StaffPage
                   user={currentUser}
                   data={data}
-                  selectedBranchId={selectedBranchId}
+                  selectedBranchId={activeBranchFilter}
                   onAddStaff={() => setUserModal({ open: true, editing: null, defaultRole: 'teacher' })}
                   onEditStaff={(m) => setUserModal({ open: true, editing: m, defaultRole: m.role })}
                   onEditTeacherFee={(m) => setEditFeeTarget({ kind: 'teacher_fee', user: m })}

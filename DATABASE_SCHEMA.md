@@ -22,7 +22,8 @@ Supports **soft delete** via `status: "active" | "closed"`.
 - `name`: string
 - `role`: `"ceo"` | `"head_teacher"` | `"teacher"` | `"student"`
 - `status`: `"active"` | `"inactive"`
-- `branchId`: string | null (`null` for CEO/Head Teacher)
+- `branchId`: string | null (`null` for CEO/Head Teacher; primary assigned branch for teachers)
+- `branchIds`: string[] (optional, teacher only — all assigned branch IDs for multi-branch access; `branchId` remains `branchIds[0]` for backward compatibility)
 - `phone`: string
 - `guardianName`, `guardianPhone`, `batch`: student fields
 - `subjects`: string[] (teacher fields)

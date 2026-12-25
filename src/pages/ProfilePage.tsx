@@ -1,7 +1,7 @@
 import { Building2, LogOut, Phone, ShieldCheck, UserRound } from 'lucide-react';
 import type { AppDataSnapshot, AppUser } from '../types/models';
 import { ROLE_LABELS } from '../types/models';
-import { formatDate, formatINR, getInitials } from '../lib/format';
+import { formatDate, formatINR, getInitials, getUserBranchIds } from '../lib/format';
 
 interface ProfilePageProps {
   user: AppUser;
@@ -10,7 +10,17 @@ interface ProfilePageProps {
 }
 
 export function ProfilePage({ user, data, onLogout }: ProfilePageProps) {
-  const branch = user.branchId ? data.branches.find((b) => b.id === user.branchId) : null;
+  const assignedBranchIds = getUserBranchIds(user);
+  const assignedBranches = assignedBranchIds
+    .map((id) => data.branches.find((b) => b.id === id))
+    .filter((b): b is NonNullable<typeof b> => Boolean(b));
+  const branch = assignedBranches[0] ?? null;
+  const branchDisplay =
+    assignedBranchIds.length === 0
+      ? 'All Branches'
+      : assignedBranchIds
+          .map((id) => data.branches.find((b) => b.id === id)?.name || id)
+          .join(', ');
   const effectiveMonthly =
     user.role === 'student'
       ? user.customMonthlyFee ?? branch?.monthlyFeeDefault ?? data.settings.globalMonthlyFeeDefault
@@ -49,8 +59,11 @@ export function ProfilePage({ user, data, onLogout }: ProfilePageProps) {
             <strong className="tabular">{user.id}</strong>
           </div>
           <div className="receipt-row">
-            <span className="text-muted"><Building2 size={14} style={{ display: 'inline', verticalAlign: '-2px' }} /> Assigned Branch</span>
-            <strong>{branch ? branch.name : 'All Branches'}</strong>
+            <span className="text-muted">
+              <Building2 size={14} style={{ display: 'inline', verticalAlign: '-2px' }} />{' '}
+              {assignedBranchIds.length > 1 ? 'Assigned Branches' : 'Assigned Branch'}
+            </span>
+            <strong style={{ textAlign: 'end' }}>{branchDisplay}</strong>
           </div>
           <div className="receipt-row">
             <span className="text-muted"><Phone size={14} style={{ display: 'inline', verticalAlign: '-2px' }} /> Phone</span>

@@ -8,7 +8,7 @@ import {
   UserX
 } from 'lucide-react';
 import type { AppDataSnapshot, AppUser } from '../types/models';
-import { formatINR, getInitials } from '../lib/format';
+import { formatINR, getInitials, userHasBranchAccess } from '../lib/format';
 import { updateUserProfile } from '../lib/dataService';
 
 interface StudentsPageProps {
@@ -37,16 +37,15 @@ export function StudentsPage({
   const [q, setQ] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | 'active' | 'inactive'>('active');
 
-  const isGlobal = user.role === 'ceo' || user.role === 'head_teacher';
   const canEditFee = user.role === 'ceo' || user.canEditFee;
-  const effectiveBranchId = isGlobal ? selectedBranchId : user.branchId || 'ALL';
   const needle = q.trim().toLowerCase();
 
   const branchMap = new Map(data.branches.map((b) => [b.id, b]));
 
   const students = data.users.filter((u) => {
     if (u.role !== 'student') return false;
-    if (effectiveBranchId !== 'ALL' && u.branchId !== effectiveBranchId) return false;
+    if (!userHasBranchAccess(user, u.branchId)) return false;
+    if (selectedBranchId !== 'ALL' && u.branchId !== selectedBranchId) return false;
     if (statusFilter !== 'all' && u.status !== statusFilter) return false;
     if (!needle) return true;
     return (

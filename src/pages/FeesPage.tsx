@@ -10,7 +10,7 @@ import {
 } from 'lucide-react';
 import type { AppDataSnapshot, AppUser, Due, DueStatus, Payment } from '../types/models';
 import { CATEGORY_LABELS, PAYMENT_METHOD_LABELS } from '../types/models';
-import { formatDate, formatDateTime, formatINR } from '../lib/format';
+import { formatDate, formatDateTime, formatINR, userHasBranchAccess } from '../lib/format';
 
 interface FeesPageProps {
   user: AppUser;
@@ -42,12 +42,12 @@ export function FeesPage({
   const isStudent = user.role === 'student';
   const isGlobal = user.role === 'ceo' || user.role === 'head_teacher';
   const canEditFee = user.role === 'ceo' || user.canEditFee;
-  const effectiveBranchId = isGlobal ? selectedBranchId : user.branchId || 'ALL';
   const needle = q.trim().toLowerCase();
 
   const dues = data.dues.filter((d) => {
     if (isStudent && d.studentId !== user.id) return false;
-    if (!isStudent && effectiveBranchId !== 'ALL' && d.branchId !== effectiveBranchId) return false;
+    if (!isStudent && !userHasBranchAccess(user, d.branchId)) return false;
+    if (!isStudent && selectedBranchId !== 'ALL' && d.branchId !== selectedBranchId) return false;
     if (statusFilter !== 'all' && d.status !== statusFilter) return false;
     if (!needle) return true;
     return (
@@ -60,7 +60,8 @@ export function FeesPage({
 
   const payments = data.payments.filter((p) => {
     if (isStudent && p.studentId !== user.id) return false;
-    if (!isStudent && effectiveBranchId !== 'ALL' && p.branchId !== effectiveBranchId) return false;
+    if (!isStudent && !userHasBranchAccess(user, p.branchId)) return false;
+    if (!isStudent && selectedBranchId !== 'ALL' && p.branchId !== selectedBranchId) return false;
     if (!needle) return true;
     return (
       p.studentName.toLowerCase().includes(needle) ||
@@ -71,7 +72,8 @@ export function FeesPage({
 
   const edits = data.feeEditLogs.filter((l) => {
     if (isStudent) return false;
-    if (effectiveBranchId !== 'ALL' && l.branchId && l.branchId !== effectiveBranchId) return false;
+    if (l.branchId && !userHasBranchAccess(user, l.branchId)) return false;
+    if (selectedBranchId !== 'ALL' && l.branchId && l.branchId !== selectedBranchId) return false;
     if (!needle) return true;
     return l.targetName.toLowerCase().includes(needle) || l.reason.toLowerCase().includes(needle);
   });

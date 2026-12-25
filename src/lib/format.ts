@@ -116,3 +116,39 @@ export function withViewTransition(update: () => void, focusTargetId?: string): 
   });
   transition.finished.finally(runFocus);
 }
+
+/**
+ * Returns a deduplicated list of assigned branch IDs for a user.
+ * Uses `branchIds` when present, falling back cleanly to the legacy single `branchId` field.
+ */
+export function getUserBranchIds(
+  user: { branchId?: string | null; branchIds?: string[] | null }
+): string[] {
+  const result: string[] = [];
+  if (Array.isArray(user.branchIds)) {
+    for (const raw of user.branchIds) {
+      if (typeof raw === 'string') {
+        const clean = raw.trim();
+        if (clean && !result.includes(clean)) result.push(clean);
+      }
+    }
+  }
+  if (result.length === 0 && typeof user.branchId === 'string' && user.branchId.trim()) {
+    result.push(user.branchId.trim());
+  }
+  return result;
+}
+
+/**
+ * Checks whether a user has access to the given branchId.
+ * CEO and Head Teacher have access to all branches; Teachers to all assigned branches.
+ */
+export function userHasBranchAccess(
+  user: { role: string; branchId?: string | null; branchIds?: string[] | null },
+  branchId: string | null | undefined
+): boolean {
+  if (user.role === 'ceo' || user.role === 'head_teacher') return true;
+  if (!branchId) return false;
+  return getUserBranchIds(user).includes(branchId);
+}
+

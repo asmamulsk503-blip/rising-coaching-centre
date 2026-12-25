@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { Archive, Building2, Edit3, MapPin, Phone, Plus, RotateCcw } from 'lucide-react';
 import type { AppDataSnapshot, AppUser, Branch } from '../types/models';
-import { formatDate, formatINR } from '../lib/format';
+import { formatDate, formatINR, getUserBranchIds } from '../lib/format';
 
 interface BranchesPageProps {
   user: AppUser;
@@ -71,7 +71,7 @@ export function BranchesPage({
         ) : (
           visible.map((br) => {
             const studentCount = data.users.filter((u) => u.role === 'student' && u.branchId === br.id).length;
-            const teacherCount = data.users.filter((u) => u.role === 'teacher' && u.branchId === br.id).length;
+            const teacherCount = data.users.filter((u) => u.role === 'teacher' && getUserBranchIds(u).includes(br.id)).length;
             const collected = data.dues
               .filter((d) => d.branchId === br.id)
               .reduce((sum, d) => sum + d.paidAmount, 0);

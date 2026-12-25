@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { Edit3, KeyRound, Plus, Search, ShieldCheck, UserCheck, UserX } from 'lucide-react';
 import type { AppDataSnapshot, AppUser } from '../types/models';
 import { ROLE_LABELS } from '../types/models';
-import { formatINR, getInitials } from '../lib/format';
+import { formatINR, getInitials, getUserBranchIds } from '../lib/format';
 import { updateUserProfile } from '../lib/dataService';
 
 interface StaffPageProps {
@@ -36,7 +36,10 @@ export function StaffPage({
   const staff = data.users.filter((u) => {
     if (u.role === 'student') return false;
     if (roleFilter !== 'all' && u.role !== roleFilter) return false;
-    if (selectedBranchId !== 'ALL' && u.branchId && u.branchId !== selectedBranchId) return false;
+    if (selectedBranchId !== 'ALL') {
+      const assigned = getUserBranchIds(u);
+      if (assigned.length > 0 && !assigned.includes(selectedBranchId)) return false;
+    }
     if (!needle) return true;
     return (
       u.name.toLowerCase().includes(needle) ||
@@ -112,7 +115,10 @@ export function StaffPage({
 
       <div className="cards-grid cards-grid-2">
         {staff.map((member) => {
-          const branch = member.branchId ? branchMap.get(member.branchId) : null;
+          const memberBranchIds = getUserBranchIds(member);
+          const branchNames = memberBranchIds.map(
+            (id) => branchMap.get(id)?.name || id
+          );
           const isCeo = member.role === 'ceo';
           const canManageThis = user.role === 'ceo' || (!isCeo && member.role !== 'head_teacher');
 
@@ -127,7 +133,9 @@ export function StaffPage({
                     <div className="record-title">{member.name}</div>
                     <div className="record-meta">{member.id} · {ROLE_LABELS[member.role]}</div>
                     <div className="record-meta">
-                      {branch ? `Branch: ${branch.name}` : 'Access: All Branches'}
+                      {branchNames.length > 0
+                        ? `${branchNames.length > 1 ? 'Branches' : 'Branch'}: ${branchNames.join(', ')}`
+                        : 'Access: All Branches'}
                     </div>
                   </div>
                 </div>
